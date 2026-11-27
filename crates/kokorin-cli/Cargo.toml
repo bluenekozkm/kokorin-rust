@@ -1,0 +1,20 @@
+[package]
+name = "kokorin-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kokorin"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+kokorin-config = { path = "../kokorin-config" }
+kokorin-jobs = { path = "../kokorin-jobs" }
+kokorin-server = { path = "../kokorin-server" }
+kokorin-store = { path = "../kokorin-store" }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

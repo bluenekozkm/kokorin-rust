@@ -1,0 +1,30 @@
+[package]
+name = "kokorin-pipeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpu-tests = ["kokorin-backend/gpu-tests", "kokorin-dit/gpu-tests"]
+
+[dependencies]
+half = { version = "2.4", default-features = false }
+# Resampling only (imageops::resize Lanczos3) for the reference preprocessing
+# parity — no codec features needed here (decoding lives in kokorin-jobs).
+image = { version = "0.25", default-features = false }
+kokorin-backend = { path = "../kokorin-backend" }
+kokorin-config = { path = "../kokorin-config" }
+kokorin-dit = { path = "../kokorin-dit" }
+kokorin-encoder = { path = "../kokorin-encoder" }
+kokorin-gguf = { path = "../kokorin-gguf", features = ["testutil"] }
+kokorin-mem = { path = "../kokorin-mem" }
+kokorin-vae = { path = "../kokorin-vae" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"

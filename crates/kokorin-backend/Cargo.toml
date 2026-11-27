@@ -1,0 +1,19 @@
+[package]
+name = "kokorin-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpu-tests = []
+
+[dependencies]
+half = { version = "2", default-features = false }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"

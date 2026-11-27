@@ -1,0 +1,30 @@
+[package]
+name = "kokorin-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpu-tests = []
+
+[dependencies]
+fastrand = "2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+kokorin-backend = { path = "../kokorin-backend" }
+kokorin-config = { path = "../kokorin-config" }
+kokorin-dit = { path = "../kokorin-dit" }
+kokorin-encoder = { path = "../kokorin-encoder" }
+kokorin-gguf = { path = "../kokorin-gguf" }
+kokorin-mem = { path = "../kokorin-mem" }
+kokorin-pipeline = { path = "../kokorin-pipeline" }
+kokorin-store = { path = "../kokorin-store" }
+kokorin-vae = { path = "../kokorin-vae" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+kokorin-gguf = { path = "../kokorin-gguf", features = ["testutil"] }

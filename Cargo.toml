@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kokorin-config",
+    "crates/kokorin-gguf",
+    "crates/kokorin-mem",
+    "crates/kokorin-backend",
+    "crates/kokorin-dit",
+    "crates/kokorin-vae",
+    "crates/kokorin-encoder",
+    "crates/kokorin-pipeline",
+    "crates/kokorin-store",
+    "crates/kokorin-jobs",
+    "crates/kokorin-server",
+    "crates/kokorin-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

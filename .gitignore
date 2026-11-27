@@ -1,0 +1,29 @@
+# Build
+/target*
+
+# User-owned config (only config.example.toml is committed)
+/config.toml
+
+# App runtime data + generated artifacts
+/data/
+/outputs/
+/kokorin/
+
+# Golden parity fixtures are model output — local only (license)
+/fixtures/golden/
+
+# Tooling
+*.log
+.zcode/
+.agents/
+.opencode/
+__pycache__/
+*.pyc
+
+# Local only
+.local
+.omc
+
+# web — playground frontend (Node toolchain)
+/web/node_modules/
+/web/dist/

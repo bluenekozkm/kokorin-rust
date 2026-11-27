@@ -1,0 +1,22 @@
+[package]
+name = "kokorin-dit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpu-tests = ["kokorin-backend/gpu-tests"]
+
+[dependencies]
+half = "2"
+kokorin-backend = { path = "../kokorin-backend" }
+kokorin-config = { path = "../kokorin-config" }
+kokorin-gguf = { path = "../kokorin-gguf", features = ["testutil"] }
+kokorin-mem = { path = "../kokorin-mem" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
+serde_json = "1"

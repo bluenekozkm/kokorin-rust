@@ -1,0 +1,62 @@
+[models.dit]
+path = "/path/to/Qwen-Image-2.1-UC-Q8_0.gguf"   # GGUF, llama.cpp format
+quant = "auto"                              # auto-detect from GGUF metadata (default);
+                                            # override: q8_0 | q6_k | q5_k_m | q4_k_m | bf16
+
+[models.text_encoder]                       # two user-supplied GGUF files
+lm = "/path/to/Qwen3-VL-8B-Q8_0.gguf"           # LM (Qwen3-VL ~8.8B)
+mmproj = "/path/to/mmproj-Qwen3-VL-8B-f16.gguf" # vision tower + merger + deepstack
+quant = "auto"                              # per-tensor dtypes vary; global override only
+
+[models.vae]                                # THE ONLY safetensors exception (bf16)
+path = "/path/to/qwen_image_2.1_vae_bf16.safetensors"
+
+[[lora]]                                    # 0..n entries; GGUF-LoRA
+path = "/path/to/pose_lora.gguf"                # (safetensors → tools/ converter)
+strength = 0.8
+targets = "default"                         # | ["transformer_blocks.*.attn.to_q", ...]
+
+[memory]
+max_ram_gib = 26.0           # HARD CAP — loader aborts when exceeded
+ram_cache_gib = 10.0
+headroom_gib = 4.0
+gate_margin_gib = 1.0        # measured constant — do not change casually
+fill_chunk_rows = 16384      # chunks ≥64 MiB go to mmap (glibc brk trap)
+prefetch = "auto"            # auto/on: next phase's weights stream to VRAM in the
+                             # background while the current phase computes; off:
+                             # synchronous loads at each phase boundary
+dit_weight_residency = "auto" # auto (decide from the file) | q8 | bf16
+                             # q8: raw Q8_0 bytes resident (~6.9 GiB vs ~13.2 bf16),
+                             # per-GEMM dequant into a fixed 2×192 MiB workspace;
+                             # ~+15% step time, ~10× faster upload
+
+[server]
+listen = "127.0.0.1:7860"
+embed_cache_max_entries = 24
+
+[runtime]
+backend = "hip"              # hip | vulkan
+steps = 40
+# seed = 123                 # optional: omit or comment out to pick random seed
+height = 832                 # multiple of 32, 256..=2048
+width = 1216
+true_cfg_scale = 1.0         # guided sampling (CFG > 1) is not implemented yet
+negative_prompt = ""
+use_kv_cache = true
+kv_cache_storage = "device"  # device | host_pinned
+                             # host_pinned: prefix K/V lives in pinned host RAM
+                             # (2 GiB per ref at output_resolution 1024) instead
+                             # of VRAM; decode streams each block's K/V back over
+                             # PCIe. Same output bit-for-bit; the denoise phase's
+                             # VRAM need drops by the cache size
+output_resolution = 1024     # ref resize; dimensions rounded to /32.
+                             # Multi-ref VRAM knob: each ref costs R² × 2 KiB of
+                             # prefix-KV VRAM (512² = 0.5 GiB/ref .. 1536² = 4.5 GiB/ref);
+                             # lower it to fit more refs on the card
+# preview_every = 1          # 0 = off (default if omitted); the final step is always saved
+decode = "gpu-banded"        # gpu-banded (fp32) | cpu-fp32 (reference)
+ref_encode_backend = "gpu-banded" # edit-route ref encode: gpu-banded (production) | cpu-fp32 (reference)
+vision_backend = "gpu"       # vision tower in the embed phase: gpu (bf16-resident; needs backend = "hip") | cpu (f32 reference)
+band_rows = 32
+tile_cols = 0                # 0 = full-width band (default, faster)
+yield_every = 4              # 0 = unlimited / no yield; device-synchronize + sleep cadence

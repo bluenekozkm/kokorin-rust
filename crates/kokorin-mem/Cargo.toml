@@ -1,0 +1,12 @@
+[package]
+name = "kokorin-mem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kokorin-backend = { path = "../kokorin-backend" }
+kokorin-config = { path = "../kokorin-config" }
+
+[dev-dependencies]
+tempfile = "3"
