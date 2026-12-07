@@ -93,9 +93,6 @@ pub struct Qwen3VlLmModel<'a> {
     /// applied to the runner whenever it is created — parity with the DiT
     /// and vision-tower paths, which honor the same config knob.
     pub yield_every: u32,
-    /// Minimum wall-clock interval (ms) between actual yields, threaded
-    /// alongside `yield_every` (`0` = a real yield on every trigger).
-    pub yield_min_interval_ms: u64,
     pub active_gpu_block: Option<GpuLmBlock>,
     /// Full-VRAM Q8_0 resident LM weights (large models, GPU path only):
     /// uploaded once on the first GPU forward, dropped by `drop_device`.
@@ -131,7 +128,6 @@ impl<'a> Qwen3VlLmModel<'a> {
             rope_config,
             runner: None,
             yield_every: DEFAULT_YIELD_EVERY,
-            yield_min_interval_ms: 0,
             active_gpu_block: None,
             resident_q8: None,
             resident_scratch: None,
@@ -204,7 +200,6 @@ impl<'a> Qwen3VlLmModel<'a> {
             rope_config,
             runner: None,
             yield_every: DEFAULT_YIELD_EVERY,
-            yield_min_interval_ms: 0,
             active_gpu_block: None,
             resident_q8: None,
             resident_scratch: None,
@@ -676,8 +671,7 @@ impl<'a> Qwen3VlLmModel<'a> {
     /// Re-binds or re-initializes GPU runner resources ready for another inference phase.
     pub fn rebind(&mut self) -> Result<(), EncoderError> {
         if self.runner.is_none() {
-            let mut runner = GpuLmRunner::new_with_yield_every(self.yield_every, None);
-            runner.scheduler.min_interval_ms = self.yield_min_interval_ms;
+            let runner = GpuLmRunner::new_with_yield_every(self.yield_every, None);
             self.runner = Some(runner);
         }
         Ok(())
@@ -690,18 +684,6 @@ impl<'a> Qwen3VlLmModel<'a> {
         self.yield_every = yield_every;
         if let Some(runner) = self.runner.as_mut() {
             runner.scheduler.yield_every = yield_every;
-        }
-    }
-
-    /// Sets the minimum wall-clock interval (ms) between ACTUAL yields,
-    /// mirroring `train.yield_min_interval_ms`. Triggers arriving sooner
-    /// after the previous real yield skip the synchronize + sleep (`0` =
-    /// a real yield on every trigger). Applies to the live runner
-    /// immediately and to every runner created later.
-    pub fn set_yield_min_interval_ms(&mut self, min_interval_ms: u64) {
-        self.yield_min_interval_ms = min_interval_ms;
-        if let Some(runner) = self.runner.as_mut() {
-            runner.scheduler.min_interval_ms = min_interval_ms;
         }
     }
 
@@ -839,8 +821,7 @@ impl<'a> Qwen3VlLmModel<'a> {
 
         // Initialize runner if needed
         if self.runner.is_none() {
-            let mut runner = GpuLmRunner::new_with_yield_every(self.yield_every, None);
-            runner.scheduler.min_interval_ms = self.yield_min_interval_ms;
+            let runner = GpuLmRunner::new_with_yield_every(self.yield_every, None);
             self.runner = Some(runner);
         }
 
