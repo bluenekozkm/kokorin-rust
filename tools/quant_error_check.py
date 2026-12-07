@@ -1,41 +1,5 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-kokorin // tools/quant_error_check.py
-
-Dev-side tool: do sai so luong tu giua 2 file GGUF (CPU-only, streaming mmap).
-
-Muc dich:
-  Do sai so tensor-theo-tensor giua file goc do chinh xac cao (BF16) va ban
-  luong tu (Q8_0, Q4_K, ...). Chay hoan toan tren CPU, doc bang mmap + xu ly
-  theo chunk nen RAM chi ton vai tram MB du file BF16 ~14 GB
-  -> khong can GPU/VRAM, khong can offload.
-
-Su dung:
-  # xem manifest tensor cua 1 file
-  python3 tools/quant_error_check.py --list data/models/qwen-image-2.1-UC-Q8_0.gguf
-
-  # sanity check: so file voi chinh no (ky vong moi sai so == 0)
-  python3 tools/quant_error_check.py \
-      --ref data/models/qwen-image-2.1-UC-Q8_0.gguf \
-      --cmp data/models/qwen-image-2.1-UC-Q8_0.gguf --tensors '^blk\\.0\\.'
-
-  # so BF16 goc vs Q8_0 (full, ghi bao cao)
-  python3 tools/quant_error_check.py \
-      --ref data/models/qwen-image-2.1-UC-BF16.gguf \
-      --cmp data/models/qwen-image-2.1-UC-Q8_0.gguf \
-      --out-md outputs/quant_report_bf16_vs_q8_0.md \
-      --out-json outputs/quant_report_bf16_vs_q8_0.json
-
-Metric moi tensor: RMSE, MAE, MaxAbsErr, CosineSim, SNR (dB), rRMSE (%).
-Tong hop weighted theo so phan tu + top tensor sai so lon nhat (SNR thap nhat).
-
-Quant ho tro dequant: F32, F16, BF16, Q8_0, Q8_K, Q4_K, Q5_K, Q6_K.
-(Q2_K / Q3_K / IQ* chua ho tro - se bao loi ro rang neu gap.)
-
-Luu y: day la dev-side analysis tool, KHONG nam trong runtime (bao toan nguyen
-tac "Cargo only"); chi doc GGUF, khong ghi vao data/models.
-"""
 
 from __future__ import annotations
 
