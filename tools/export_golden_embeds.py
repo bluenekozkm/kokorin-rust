@@ -1,33 +1,4 @@
 #!/usr/bin/env python3
-"""Offline Python tool to export golden embeddings for the Qwen3-VL Text Encoder LM.
-
-USER-RUN, OFFLINE: this script is never part of the build, the tests, or the
-runtime. It computes golden reference embeddings
-directly from GGUF weights or generates synthetic references for parity checks.
-
-Features:
-- Pure numpy implementation of Qwen3-VL text encoder forward pass:
-  * Per-row embedding dequantization
-  * RMSNorm (eps=1e-6)
-  * QK-Norm (applied per-head)
-  * RoPE (freq_base=5000000.0, head_dim=128)
-  * GQA (32 Q heads, 8 KV heads -> 4:1) with causal mask
-  * SwiGLU FFN: down(silu(gate) * up)
-  * Residual connections
-  * Crucial contract: SKIPS output_norm.weight (returns hidden states directly BEFORE final RMSNorm)
-- Synthetic mode (`--synthetic`): produces a deterministic synthetic golden fixture for unit tests.
-
-Usage:
-    # Real model export:
-    python3 tools/export_golden_embeds.py \
-        --model data/models/qwen3vl_8b_q8.gguf \
-        --prompt "a cat sitting in a sunlit window" \
-        --output fixtures/golden/qwen3vl_cat_embeds.json
-
-    # Synthetic reference export:
-    python3 tools/export_golden_embeds.py --synthetic \
-        --output fixtures/synthetic_golden_embeds.json
-"""
 
 import argparse
 import json

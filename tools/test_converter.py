@@ -1,18 +1,4 @@
 #!/usr/bin/env python3
-"""Automated tests for tools/convert_and_quantize.py.
-
-Verifies:
-1. Memory-mapped (mmap) streaming conversion from Safetensors to GGUF (BF16, Q8_0, Q4_0, Q4_K).
-2. Preserving 1D tensors (bias, norm) as BF16.
-3. Quantizing 2D weight tensors to target format with accurate error bounds.
-4. GGUF header validity (magic, version 3, 32-byte alignment).
-5. Re-quantizing from GGUF to GGUF via streaming mmap.
-6. Full Text Encoder & Vision Tower (mmproj) support:
-   - Preserves all KV metadata (tokenizer.ggml.tokens array, tokenizer.chat_template, general.*).
-   - Handles text encoder naming (token_embd.weight, norms, biases).
-7. Strict official GGUF format policy:
-   - Rejection of non-official quantization formats (e.g. int8-convrot, nf4) on both CLI and input files.
-"""
 
 import json
 import subprocess

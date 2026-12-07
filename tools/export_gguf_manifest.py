@@ -1,25 +1,4 @@
 #!/usr/bin/env python3
-"""Export a GGUF manifest for the kokorin parity tests.
-
-USER-RUN, OFFLINE: this script is never part of the build, the tests, or the
-runtime. It depends on numpy only — no torch — so its dequantization is an
-independent implementation of the pinned semantics (f32 IEEE arithmetic,
-exact f16 scale conversion, i.e. llama.cpp CPU semantics).
-
-K-quant layouts follow ComfyUI-GGUF dequant.py (Apache-2.0, (c) City96),
-the designated reference implementation.
-
-Usage:
-    python3 tools/export_gguf_manifest.py /abs/model.gguf \
-        [-o fixtures/golden/model.manifest.json]
-
-The output JSON is gitignored (fixtures/golden/) because it is derived
-from model weights. Then run the Rust side:
-
-    cargo test -p kokorin-gguf --test parity -- --ignored \
-        KOKORIN_GGUF_FILE=/abs/model.gguf \
-        KOKORIN_GGUF_MANIFEST=/abs/model.manifest.json
-"""
 
 import argparse
 import hashlib

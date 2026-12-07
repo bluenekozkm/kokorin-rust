@@ -1,17 +1,4 @@
 #!/usr/bin/env python3
-"""Tiny read-only gallery for generated PNGs (and logs) over SSH.
-
-Offline dev tool only: it is not part of the build, the tests, or the runtime.
-Run it by hand when you need to look at `kokorin/outputs/` from another machine:
-
-    python3 tools/preview_server.py --port 8000
-    # then, from your laptop:
-    ssh -N -L 8000:127.0.0.1:8000 <user>@<host>
-    # and open http://127.0.0.1:8000
-
-Only files inside the served directory are reachable; there is no upload,
-no write path, and no directory listing outside it.
-"""
 
 from __future__ import annotations
 

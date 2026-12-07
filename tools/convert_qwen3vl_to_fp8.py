@@ -1,13 +1,4 @@
-#!/usr/bin/env python3
-"""
-Streaming conversion of Qwen3-VL-8B weights to FP8 (float8_e4m3fn) with scales.
-Memory footprint is O(1) tensor (< 100MB RAM), preventing system RAM explosion.
-
-Usage:
-    python3 tools/convert_qwen3vl_to_fp8.py \
-        --src /path/to/qwen3vl_8b_bf16.safetensors \
-        --dst /path/to/qwen3vl_8b_fp8.safetensors
-"""
+#!/usr/bin/env python
 
 import argparse
 import gc

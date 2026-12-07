@@ -1,47 +1,4 @@
 #!/usr/bin/env python3
-"""DiT golden exporter for kokorin parity tests.
-
-USER-RUN, OFFLINE: never part of the build, tests, or the runtime. Run from
-the kokorin checkout with a Python environment that provides torch +
-diffusers (the correctness oracle `transformer_qwenimage21.py`).
-
-Two modes:
-
-1. Tiny golden (default) — reconstructs the deterministic non-zero weights
-   produced by `kokorin_gguf::testutil::create_dummy_dit_gguf` (same
-   salt-fold + bf16-truncation recipe, mirrored here in numpy), runs the
-   diffusers `QwenImage21Transformer2DModel` in fp32 on CPU, and writes
-   `fixtures/golden/dit_tiny.json`. The Rust test `test_golden_step1_latent`
-   reads that fixture and compares `DitModel::forward` (relative L2 ≤ 1e-3).
-
-2. Real step-1 golden — loads the real **GGUF** DiT (`--dit-gguf`, default:
-   the BF16 GGUF next to the checkpoint) into the diffusers
-   `QwenImage21Transformer2DModel`, replays one oracle forward at step 1
-   (`timestep = 1.0`), and writes `fixtures/golden/dit_real_step1.json` for
-   `test_golden_real_step1_latent`. The checkpoint directory only ships
-   `transformer/config.json` (no `diffusion_pytorch_model.*`), so the GGUF is
-   the authoritative weight source; the pipeline is never instantiated (the
-   text-encoder shards named in its index are absent too). Text conditioning
-   is taken from a real `data/embed_cache.bin` entry when available.
-
-Usage:
-
-    # tiny golden
-    python3 \
-        tools/dit_golden_export.py
-
-    # real step-1 golden (defaults: BF16 GGUF, config from the checkpoint,
-    # 4 blocks so the Rust CPU reference fits in RAM; use --num-blocks 32 on a
-    # large machine)
-    python3 \
-        tools/dit_golden_export.py \
-        --checkpoint data/qwen-image-2.1 \
-        --dit-gguf data/models/qwen-image-2.1-UC-BF16.gguf \
-        --prompt "a red cube on a table"
-
-Outputs live under fixtures/golden/ (gitignored — model output).
-"""
-
 from __future__ import annotations
 
 import argparse
