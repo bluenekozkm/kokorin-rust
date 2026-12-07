@@ -26,7 +26,7 @@ GGML_TYPE_NAMES = {
     26: "I64", 27: "I32", 28: "I16", 29: "F64", 30: "BF16",
 }
 
-# (block_elems, block_bytes) cho cac quant type ho tro
+# (block_elems, block_bytes) for supported quant types
 BLOCK_SPEC = {
     8: (32, 34),    # Q8_0 : f16 d + 32 x i8
     12: (256, 144),  # Q4_K : f16 d + f16 dmin + 12 x u8 scales + 128 x u8
@@ -55,14 +55,14 @@ for _t, (_be, _bb) in BLOCK_SPEC.items():
 
 
 # ---------------------------------------------------------------------------
-# Dequant (vectorized, theo layout chuan llama.cpp / ggml)
+# Dequant (vectorized, following the standard llama.cpp / ggml layout)
 # ---------------------------------------------------------------------------
 def _k_scale_min(s: np.ndarray):
-    """ggml get_scale_min_k4 cho toan bo block.
+    """ggml get_scale_min_k4 for the whole block.
 
     s: (nb, 12) u8 -> (sc, mi): (nb, 8) float32.
-    Luu y: voi j<4 chi muc j-4 la am (wraparound) nhung gia tri bi `np.where`
-    loai bo, khong anh huong ket qua.
+    Note: for j<4 only the j-4 entries are negative (wraparound), but those
+    values are filtered out by `np.where`, so they don't affect the result.
     """
     j = np.arange(8)
     small = j < 4
@@ -130,7 +130,7 @@ def deq_q6_k(a: np.ndarray) -> np.ndarray:
     nb = a.shape[0]
     out = np.empty((nb, 256), dtype=np.float32)
     l = np.arange(32)
-    isarr = l // 16  # chi so scale con trong moi nua block
+    isarr = l // 16  # scale index within each half-block
     for c in range(2):
         qa = ql[:, c * 64: c * 64 + 32]      # ql[l]     -> y[l], y[l+64]
         qb = ql[:, c * 64 + 32: c * 64 + 64]  # ql[l+32]  -> y[l+32], y[l+96]
@@ -205,7 +205,7 @@ def _read_kv_value(f, vt: int):
 
 
 class GGUFFile:
-    """Doc GGUF v2/v3 bang mmap; khong load du lieu tensor vao RAM."""
+    """Reads GGUF v2/v3 via mmap; tensor data is never loaded into RAM."""
 
     def __init__(self, path: str):
         self.path = path
@@ -213,11 +213,11 @@ class GGUFFile:
         self.f = open(path, "rb")
         magic = self.f.read(4)
         if magic != b"GGUF":
-            raise ValueError(f"{path}: khong phai file GGUF")
+            raise ValueError(f"{path}: not a GGUF file")
         (self.version,) = struct.unpack("<I", self.f.read(4))
         if self.version not in (2, 3):
-            print(f"[warn] {path}: GGUF version {self.version} (ky vong 3), "
-                  f"van thu parse", file=sys.stderr)
+            print(f"[warn] {path}: GGUF version {self.version} (expected 3), "
+                  f"attempting to parse anyway", file=sys.stderr)
         (self.n_tensors,) = struct.unpack("<Q", self.f.read(8))
         (self.n_kv,) = struct.unpack("<Q", self.f.read(8))
         self.kv = {}
@@ -240,17 +240,18 @@ class GGUFFile:
         for name in self.order:
             nb, _ = self.tensor_nbytes(name)
             if self.data_off + self.tensors[name][2] + nb > self.fsize:
-                raise ValueError(f"{path}: tensor '{name}' vuot qua kich thuoc file")
+                raise ValueError(f"{path}: tensor '{name}' exceeds file size")
         self.mm = mmap.mmap(self.f.fileno(), 0, access=mmap.ACCESS_READ)
 
     def close(self):
         import gc
-        gc.collect()  # giai phong cac numpy view con tro vao mmap neu co
+        gc.collect()  # release any numpy views still pointing into the mmap
         try:
             self.mm.close()
         except BufferError:
-            # van con view dang tham chieu (vd ben caller giu mang f32 tra ve);
-            # bo qua - OS se don dep khi file object / process duoc giai phong
+            # a view is still referenced (e.g. the caller holds the returned
+            # f32 array); ignore it - the OS cleans up when the file object /
+            # process is released
             pass
         self.f.close()
 
@@ -266,14 +267,15 @@ class GGUFFile:
         if tt in BLOCK_SPEC:
             be, bb = BLOCK_SPEC[tt]
             if n % be:
-                raise ValueError(f"tensor '{name}': n={n} khong chia het cho block {be}")
+                raise ValueError(f"tensor '{name}': n={n} is not divisible "
+                                 f"by block size {be}")
             return (n // be) * bb, n
         raise ValueError(f"tensor '{name}': ggml type {tt} "
-                         f"({GGML_TYPE_NAMES.get(tt, '?')}) chua ho tro")
+                         f"({GGML_TYPE_NAMES.get(tt, '?')}) is not supported")
 
     def read_f32(self, name: str, pos: int, k: int) -> np.ndarray:
-        """Doc k phan tu (bat dau tu vi tri pos - phai la boi cua block size)
-        va tra ve mang float32 1D."""
+        """Read k elements starting at position pos (must be a multiple of
+        the block size) and return a 1D float32 array."""
         dims, tt, off = self.tensors[name]
         base = self.data_off + off
         if tt in ELEM_SPEC:
@@ -287,7 +289,7 @@ class GGUFFile:
 
 
 # ---------------------------------------------------------------------------
-# So sanh + metric
+# Comparison + metrics
 # ---------------------------------------------------------------------------
 def compare_tensor(gref: GGUFFile, gcmp: GGUFFile, name: str,
                    chunk_elems: int) -> dict:
@@ -306,7 +308,7 @@ def compare_tensor(gref: GGUFFile, gcmp: GGUFFile, name: str,
     step = math.lcm(be_r, be_c)
     n = gref.n_elems(name)
     if tt_c in BLOCK_SPEC and n % be_c:
-        row["error"] = f"n={n} khong chia het cho block {be_c} cua {row['cmp_type']}"
+        row["error"] = f"n={n} is not divisible by {row['cmp_type']} block size {be_c}"
         return row
 
     N = 0
@@ -318,7 +320,7 @@ def compare_tensor(gref: GGUFFile, gcmp: GGUFFile, name: str,
         k = min(chunk_elems, n - pos)
         k -= k % step
         if k <= 0:
-            k = step  # khong xay ra vi n chia het cho step
+            k = step  # cannot happen: n is divisible by step
         a = gref.read_f32(name, pos, k).astype(np.float64)
         b = gcmp.read_f32(name, pos, k).astype(np.float64)
         df = a - b
@@ -358,7 +360,7 @@ def fmt(v, spec, width):
 
 def print_row(r: dict, idx: int, total: int) -> None:
     if r["error"]:
-        print(f"[{idx}/{total}] {r['name']:<44} LOI: {r['error']}", flush=True)
+        print(f"[{idx}/{total}] {r['name']:<44} ERROR: {r['error']}", flush=True)
         return
     print(f"[{idx}/{total}] {r['name']:<44} {r['ref_type']:>5}->{r['cmp_type']:<5}"
           f" n={r['n']:>11}"
@@ -373,7 +375,7 @@ def print_row(r: dict, idx: int, total: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Bao cao
+# Report
 # ---------------------------------------------------------------------------
 def write_markdown(path, args, gref, gcmp, rows, sums, elapsed):
     N = sums["N"]
@@ -383,10 +385,10 @@ def write_markdown(path, args, gref, gcmp, rows, sums, elapsed):
         f"alignment {gref.alignment}, {gref.n_tensors} tensors)",
         f"- cmp: `{gcmp.path}` (GGUF v{gcmp.version}, "
         f"alignment {gcmp.alignment}, {gcmp.n_tensors} tensors)",
-        f"- tensor so sanh: {len(rows)} | thoi gian: {elapsed:.1f}s | "
+        f"- tensors compared: {len(rows)} | elapsed: {elapsed:.1f}s | "
         f"chunk: {args.chunk} elems", "",
-        "## Tong hop (weighted)", "",
-        "| metric | gia tri |", "|---|---:|",
+        "## Summary (weighted)", "",
+        "| metric | value |", "|---|---:|",
     ]
     if N:
         rmse = math.sqrt(sums["ssd"] / N)
@@ -403,7 +405,7 @@ def write_markdown(path, args, gref, gcmp, rows, sums, elapsed):
             f"| CosineSim | {cos:.8f} |" if cos is not None else "| CosineSim | n/a |",
             f"| SNR (dB) | {snr:.2f} |" if snr is not None else "| SNR (dB) | inf |",
         ]
-    lines += ["", "## Chi tiet theo tensor", "",
+    lines += ["", "## Per-tensor details", "",
               "| tensor | ref | cmp | elems | RMSE | MAE | MaxAbs | cos | SNR dB | rRMSE % |",
               "|---|---|---|---:|---:|---:|---:|---:|---:|---:|"]
     for r in rows:
@@ -436,22 +438,22 @@ def jsonable(v):
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(
-        description="So sanh sai so luong tu giua 2 file GGUF (CPU, mmap streaming).")
-    p.add_argument("--ref", help="file GGUF tham chieu (do chinh xac cao hon, vi du BF16)")
-    p.add_argument("--cmp", help="file GGUF can do (ban quant)")
-    p.add_argument("--tensors", help="regex loc ten tensor (re.search)")
-    p.add_argument("--exclude", help="regex loai tru ten tensor")
+        description="Compare quantization error between 2 GGUF files (CPU, mmap streaming).")
+    p.add_argument("--ref", help="reference GGUF file (higher precision, e.g. BF16)")
+    p.add_argument("--cmp", help="GGUF file to measure (the quantized one)")
+    p.add_argument("--tensors", help="regex to filter tensor names (re.search)")
+    p.add_argument("--exclude", help="regex to exclude tensor names")
     p.add_argument("--chunk", type=int, default=1 << 21,
-                   help="so phan tu moi chunk (mac dinh 2097152)")
+                   help="elements per chunk (default 2097152)")
     p.add_argument("--list", action="store_true",
-                   help="chi in manifest tensor cua file --ref roi thoat")
-    p.add_argument("--out-md", help="ghi bao cao markdown")
-    p.add_argument("--out-json", help="ghi bao cao json")
+                   help="print the tensor manifest of the --ref file and exit")
+    p.add_argument("--out-md", help="write a markdown report")
+    p.add_argument("--out-json", help="write a JSON report")
     args = p.parse_args(argv)
 
     if args.list:
         if not args.ref:
-            p.error("--list can --ref <file.gguf>")
+            p.error("--list requires --ref <file.gguf>")
         g = GGUFFile(args.ref)
         print(f"file   : {g.path} ({g.fsize/2**30:.2f} GiB)")
         print(f"gguf   : v{g.version}, alignment={g.alignment}, "
@@ -466,12 +468,12 @@ def main(argv=None) -> int:
             dims, tt, _ = g.tensors[name]
             print(f"[{i:>5}] {name:<52} {GGML_TYPE_NAMES.get(tt, str(tt)):>8} "
                   f"dims={list(dims)} n={n} {nb/2**20:>9.2f} MiB")
-        print(f"tong du lieu tensor: {total/2**30:.2f} GiB")
+        print(f"total tensor data: {total/2**30:.2f} GiB")
         g.close()
         return 0
 
     if not args.ref or not args.cmp:
-        p.error("can --ref va --cmp (hoac --list)")
+        p.error("requires --ref and --cmp (or --list)")
 
     chunk_elems = max(args.chunk, 256)
     t0 = time.time()
@@ -492,13 +494,13 @@ def main(argv=None) -> int:
 
     print(f"ref: {gref.path} (v{gref.version}, {gref.n_tensors} tensors)")
     print(f"cmp: {gcmp.path} (v{gcmp.version}, {gcmp.n_tensors} tensors)")
-    print(f"tensor dung ten: {len(names_ref & names_cmp)} | "
-          f"chi co o ref: {len(only_ref)} | chi co o cmp: {len(only_cmp)}")
+    print(f"tensors with same name: {len(names_ref & names_cmp)} | "
+          f"only in ref: {len(only_ref)} | only in cmp: {len(only_cmp)}")
     if only_ref:
-        print("  ref-only (10 dau): " + ", ".join(only_ref[:10]))
+        print("  ref-only (first 10): " + ", ".join(only_ref[:10]))
     if only_cmp:
-        print("  cmp-only (10 dau): " + ", ".join(only_cmp[:10]))
-    print(f"so sanh {len(common)} tensor (chunk={chunk_elems} elems) ...\n")
+        print("  cmp-only (first 10): " + ", ".join(only_cmp[:10]))
+    print(f"comparing {len(common)} tensors (chunk={chunk_elems} elems) ...\n")
 
     rows, ok_rows = [], []
     sums = {"N": 0, "sad": 0.0, "ssd": 0.0, "dot": 0.0, "sa2": 0.0, "sb2": 0.0}
@@ -521,7 +523,7 @@ def main(argv=None) -> int:
 
     elapsed = time.time() - t0
     N = sums["N"]
-    print(f"\n=== TONG HOP (weighted, {N} elems, {elapsed:.1f}s) ===")
+    print(f"\n=== SUMMARY (weighted, {N} elems, {elapsed:.1f}s) ===")
     if N:
         rmse = math.sqrt(sums["ssd"] / N)
         mae = sums["sad"] / N
@@ -541,7 +543,7 @@ def main(argv=None) -> int:
 
     if args.out_md:
         write_markdown(args.out_md, args, gref, gcmp, rows, sums, elapsed)
-        print(f"\nda ghi: {args.out_md}")
+        print(f"\nwrote: {args.out_md}")
     if args.out_json:
         doc = {
             "ref": {"path": gref.path, "version": gref.version,
@@ -569,7 +571,7 @@ def main(argv=None) -> int:
         with open(args.out_json, "w", encoding="utf-8") as f:
             json.dump(doc, f, ensure_ascii=False, indent=1)
             f.write("\n")
-        print(f"da ghi: {args.out_json}")
+        print(f"wrote: {args.out_json}")
 
     gref.close()
     gcmp.close()

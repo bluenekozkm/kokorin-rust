@@ -68,7 +68,7 @@ def render_index(root: str) -> str:
         <figcaption>
           <code>{html.escape(name)}</code><br>
           <span class="meta">{stamp} &middot; {human_size(size)}</span><br>
-          <a class="raw" href="{href}" target="_blank">mở ảnh gốc</a>
+          <a class="raw" href="{href}" target="_blank">open original image</a>
         </figcaption>
       </figure>"""
         )
@@ -79,7 +79,7 @@ def render_index(root: str) -> str:
     )
 
     return f"""<!doctype html>
-<html lang="vi">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -106,7 +106,7 @@ def render_index(root: str) -> str:
 </head>
 <body>
   <h1>kokorin outputs</h1>
-  <div class="sub">{html.escape(os.path.abspath(root))} &middot; {len(entries)} ảnh &middot; tự cập nhật khi tải lại trang</div>
+  <div class="sub">{html.escape(os.path.abspath(root))} &middot; {len(entries)} images &middot; auto-refreshes on page reload</div>
   <div class="grid">{''.join(cards)}
   </div>
   {f'<h2 style="font-size:15px;margin-top:28px">Log</h2><ul>{log_links}</ul>' if log_links else ''}
