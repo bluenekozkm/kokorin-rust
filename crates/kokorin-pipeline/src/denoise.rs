@@ -102,8 +102,8 @@ impl DenoiseLoop {
             // 3. Scheduler integration step
             scheduler.step(&v, latents, step_idx)?;
 
-            // 4. Advance the yield cadence counter. A fired yield is a pure
-            // synchronize barrier with no sleep, so the run stays raw.
+            // 4. Advance the yield cadence counter (fired yields are pure
+            // synchronize barriers — no sleep).
             self.yield_scheduler.step();
 
             // 5. Preview callback cadence

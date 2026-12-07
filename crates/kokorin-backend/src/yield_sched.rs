@@ -4,10 +4,8 @@ pub const DEFAULT_YIELD_EVERY: u32 = 4;
 /// Dispatch-cadence scheduler that synchronizes the GPU every `yield_every`
 /// dispatch units (or once per denoise step).
 ///
-/// A fired yield is a pure stream/device synchronize — there is deliberately
-/// **no sleep**. The barrier keeps host and device in step and lets a
-/// cancellation check land between batches, but it never deliberately starves
-/// the GPU, so a measured run shows raw GPU duty cycles.
+/// A fired yield is a pure synchronize barrier — no sleep — so the host waits
+/// for queued work without deliberately pausing the GPU between batches.
 #[derive(Debug, Clone, PartialEq)]
 pub struct YieldScheduler {
     /// Number of steps between yield triggers (0 disables yielding).

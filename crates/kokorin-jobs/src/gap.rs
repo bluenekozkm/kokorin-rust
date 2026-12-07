@@ -39,9 +39,9 @@ const DEFAULT_IDLE_PCT: u8 = 10;
 /// appending past it instead of growing without bound (marks keep recording).
 const DEFAULT_MAX_SAMPLES: usize = 600_000;
 
-/// Environment-resolved tracker configuration.
+/// Environment-resolved tracker configuration (internal to [`GpuGapTracker`]).
 #[derive(Clone, Debug)]
-pub struct GapConfig {
+struct GapConfig {
     /// Sampler period in milliseconds.
     pub sample_ms: u64,
     /// Busy percent below which a sample counts as idle.
@@ -83,8 +83,6 @@ pub struct PhaseStat {
     pub samples: usize,
     /// Mean busy percent over the samples.
     pub busy_mean: f64,
-    /// Minimum busy percent over the samples.
-    pub busy_min: u8,
     /// Total idle time in ms (`idle samples × sample period`).
     pub idle_ms: f64,
     /// Number of idle stretches (consecutive runs of idle samples).
@@ -122,7 +120,6 @@ impl State {
 /// no-op and no thread is spawned, so production runs pay nothing.
 pub struct GpuGapTracker {
     cfg: Option<GapConfig>,
-    idle_pct: u8,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     sampler: Option<std::thread::JoinHandle<()>>,
@@ -132,36 +129,23 @@ impl GpuGapTracker {
     /// Builds a tracker from the environment; starts the sampler thread when
     /// tracking is enabled and a sysfs counter was found.
     pub fn from_env() -> Self {
-        let cfg = GapConfig::from_env();
-        let Some(cfg) = cfg else {
-            return Self {
-                cfg: None,
-                idle_pct: DEFAULT_IDLE_PCT,
-                state: Arc::new(Mutex::new(State::empty())),
-                stop: Arc::new(AtomicBool::new(false)),
-                sampler: None,
-            };
+        let Some(cfg) = GapConfig::from_env() else {
+            return Self::disabled();
         };
         let sysfs = cfg.sysfs.clone().or_else(find_busy_sysfs);
         let Some(sysfs) = sysfs else {
             return Self::disabled();
         };
         let period = Duration::from_millis(cfg.sample_ms.max(1));
-        let state = Arc::new(Mutex::new(State {
-            base: Instant::now(),
-            samples: Vec::new(),
-            marks: Vec::new(),
-            full: false,
-        }));
+        let state = Arc::new(Mutex::new(State::empty()));
         let stop = Arc::new(AtomicBool::new(false));
         let sampler = spawn_sampler(
             Arc::clone(&state),
             Arc::clone(&stop),
-            sysfs.clone(),
+            sysfs,
             period,
         );
         Self {
-            idle_pct: cfg.idle_pct,
             cfg: Some(cfg),
             state,
             stop,
@@ -172,7 +156,6 @@ impl GpuGapTracker {
     fn disabled() -> Self {
         Self {
             cfg: None,
-            idle_pct: DEFAULT_IDLE_PCT,
             state: Arc::new(Mutex::new(State::empty())),
             stop: Arc::new(AtomicBool::new(false)),
             sampler: None,
@@ -189,14 +172,9 @@ impl GpuGapTracker {
     /// timeline stays intact even when duty sampling stopped.
     pub fn mark_at(&self, at: Instant, name: &str) {
         let Some(arc) = self.locked_state() else { return };
-        let mut st = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = arc.lock().expect("gpu gap state");
         let us = at.saturating_duration_since(st.base).as_micros() as u64;
         st.marks.push((us, name.to_string()));
-    }
-
-    /// Records a named mark at the current instant.
-    pub fn mark(&self, name: &str) {
-        self.mark_at(Instant::now(), name);
     }
 
     /// Drops one mark per internal phase of a GPU step, reconstructed from
@@ -231,12 +209,12 @@ impl GpuGapTracker {
         let Some(cfg) = self.cfg.as_ref() else {
             return Vec::new();
         };
-        let idle_pct = self.idle_pct_or(cfg.idle_pct);
+        let idle_pct = cfg.idle_pct;
         let period_ms = cfg.sample_ms.max(1) as f64;
         let Some(arc) = self.locked_state() else {
             return Vec::new();
         };
-        let st = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let st = arc.lock().expect("gpu gap state");
         let from_us = from.saturating_duration_since(st.base).as_micros() as u64;
         let to_us = to.saturating_duration_since(st.base).as_micros() as u64;
         let marks: Vec<(u64, String)> = st
@@ -298,9 +276,8 @@ impl GpuGapTracker {
                             (e.busy_mean * e.samples as f64 + s.busy_mean * s.samples as f64)
                                 / total_samples as f64
                         } else {
-                            e.busy_mean.max(s.busy_mean)
+                            0.0
                         };
-                        e.busy_min = e.busy_min.min(s.busy_min);
                         e.wall_ms += s.wall_ms;
                         e.samples += s.samples;
                         e.idle_ms += s.idle_ms;
@@ -332,14 +309,6 @@ impl GpuGapTracker {
         Some(Arc::clone(&self.state))
     }
 
-    fn idle_pct_or(&self, fallback: u8) -> u8 {
-        if self.idle_pct > 0 {
-            self.idle_pct
-        } else {
-            fallback
-        }
-    }
-
     /// Statistics for one `[a, b)` µs interval over a sample slice.
     fn stat_range(
         a: u64,
@@ -350,7 +319,6 @@ impl GpuGapTracker {
         samples: &[(u64, u8)],
     ) -> PhaseStat {
         let mut busy_sum = 0u64;
-        let mut busy_min = u8::MAX;
         let mut count = 0usize;
         let mut idle_samples = 0usize;
         let mut stretches = 0u32;
@@ -362,7 +330,6 @@ impl GpuGapTracker {
             }
             count += 1;
             busy_sum += v as u64;
-            busy_min = busy_min.min(v);
             if v < idle_pct {
                 idle_samples += 1;
                 run += 1;
@@ -384,7 +351,6 @@ impl GpuGapTracker {
             wall_ms: (b - a) as f64 / 1000.0,
             samples: count,
             busy_mean,
-            busy_min: if busy_min == u8::MAX { 0 } else { busy_min },
             idle_ms: idle_samples as f64 * period_ms,
             idle_stretches: stretches,
             longest_idle_ms: longest_run as f64 * period_ms,
@@ -413,10 +379,8 @@ fn spawn_sampler(
                 match std::fs::read_to_string(&path) {
                     Ok(txt) => {
                         consecutive_errors = 0;
-                        let v: u64 = txt.trim().parse().unwrap_or(0);
-                        let v = v.min(100) as u8;
-                        let mut st =
-                            state.lock().unwrap_or_else(|e| e.into_inner());
+                        let v = txt.trim().parse().unwrap_or(0).min(100) as u8;
+                        let mut st = state.lock().expect("gpu gap state");
                         if !st.full {
                             let us = st.base.elapsed().as_micros() as u64;
                             st.samples.push((us, v));
