@@ -463,6 +463,17 @@ pub(crate) fn run_denoise_job_with(
     });
     let timesteps = scheduler.timesteps().to_vec();
 
+    // GPU gap tracking (KOKORIN_GAP_TRACK): duty-cycle sampler plus per-phase
+    // marks for the denoise loop; inert when the env knob is off.
+    let mut gap = crate::gap::GpuGapTracker::from_env();
+    let mut gap_windows: Vec<(std::time::Instant, std::time::Instant)> = Vec::new();
+    let mut gap_prev_end: Option<std::time::Instant> = None;
+    if gap.enabled() {
+        hooks.emit(JobEvent::Log(
+            "[Denoise] GPU gap tracking enabled (KOKORIN_GAP_TRACK)".to_string(),
+        ));
+    }
+
     // Diagnostic stage breakdown: `KOKORIN_TIMING=1` charges each bucket with a
     // stream sync, so the numbers are GPU time rather than queue time.
     let stage_timing = std::env::var("KOKORIN_TIMING")
@@ -502,9 +513,14 @@ pub(crate) fn run_denoise_job_with(
                 latents: cur_latents,
             };
             let t_step = std::time::Instant::now();
+            let t_entry = std::time::Instant::now();
+            let mut gpu_perf: Option<kokorin_dit::StepPerf> = None;
             let v_pos = if hip {
                 match dit_model.forward_gpu(&streamer, &cond, t) {
-                    Ok(v) => Ok::<Vec<f32>, kokorin_pipeline::PipelineError>(v),
+                    Ok(v) => {
+                        gpu_perf = Some(dit_model.last_step_perf());
+                        Ok::<Vec<f32>, kokorin_pipeline::PipelineError>(v)
+                    }
                     Err(e) => {
                         hooks.emit(JobEvent::Log(format!(
                             "[Denoise] Warning: GPU forward failed at step {}/{}: {e:?}; \
@@ -583,6 +599,42 @@ pub(crate) fn run_denoise_job_with(
             if step_idx == 0 {
                 emit_vram_watermark(hooks, "after step 1 (per-step scratch resident)");
             }
+            // Sync-free per-step breakdown (shared helper, same line the edit
+            // route prints): the t2i route used to stay silent here.
+            if let Some(p) = gpu_perf.as_ref() {
+                crate::perf::emit_step_perf(
+                    hooks,
+                    p,
+                    crate::perf::StepPerfCtx {
+                        step_idx,
+                        total_steps: params.steps as usize,
+                        t_step,
+                        t_entry,
+                        concat_ms: 0.0,
+                    },
+                );
+            }
+            // GPU gap tracking: close the step window with the internal-phase
+            // marks reconstructed from `StepPerf`, then report where the GPU
+            // idled inside this step.
+            if gap.enabled() {
+                let t_end = std::time::Instant::now();
+                if let Some(prev_end) = gap_prev_end.take() {
+                    gap_windows.push((prev_end, t_step));
+                }
+                gap.mark_at(t_step, &format!("s{}", step_idx + 1));
+                if let Some(p) = gpu_perf.as_ref() {
+                    gap.mark_step_phases(p);
+                }
+                gap.mark_at(t_end, "end");
+                gap_windows.push((t_step, t_end));
+                hooks.emit(JobEvent::Log(crate::gap::format_step_report(
+                    step_idx + 1,
+                    params.steps as usize,
+                    &gap.report_range(t_step, t_end),
+                )));
+                gap_prev_end = Some(t_end);
+            }
             Ok(v)
         },
         |step_idx, cur_latents| {
@@ -612,6 +664,14 @@ pub(crate) fn run_denoise_job_with(
             Ok(())
         },
     )?;
+
+    // GPU gap tracking: loop-wide summary — which phase leaves the GPU idle.
+    if gap.enabled() {
+        hooks.emit(JobEvent::Log(crate::gap::format_gap_summary(
+            &gap.aggregate(&gap_windows),
+        )));
+        gap.stop();
+    }
 
     // Denoise→decode boundary: sync FIRST, release the DiT (drop_device),
     // verify_release, advance, then obtain the prefetched/resident decoder.

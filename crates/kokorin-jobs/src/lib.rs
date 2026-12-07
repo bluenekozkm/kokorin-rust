@@ -36,8 +36,10 @@ pub mod edit;
 pub mod embed;
 pub mod error;
 pub mod events;
+pub mod gap;
 pub mod media;
 pub mod params;
+pub mod perf;
 pub mod phase;
 pub mod slots;
 
