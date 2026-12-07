@@ -300,15 +300,14 @@ pub struct StepPerf {
     /// rows readback (drains the queued block backlog) and the proj_out
     /// result readback. Subset of `final_stage_ms`.
     pub readback_ms: f64,
-    /// Fired-yield wall time minus the constant sleep (device sync + queue
-    /// drain).
+    /// Fired-yield wall time (device sync + queue drain). A yield is a pure
+    /// barrier, so this is the whole yield wall.
     pub yield_sync_ms: f64,
-    /// `yields * DEFAULT_YIELD_SLEEP_MS` — the sleep is a fixed constant
-    /// inside `YieldScheduler::step_and_yield_hip` (the API merges sync and
-    /// sleep into one call), so it is charged exactly per fired yield
-    /// instead of timed separately.
+    /// Always 0: the fixed sleep inside a fired yield was removed for raw GPU
+    /// measurement, so there is no sleep left to charge. Kept only for the
+    /// `[Denoise][perf]` line shape.
     pub yield_sleep_ms: f64,
-    /// Yields that fired (sync + sleep executed).
+    /// Yields that fired (a sync barrier executed).
     pub yields: u64,
     /// Bands the batched GEMM launch could not serve (per-band host loop
     /// ran instead) — an "on-off GPU" signature.
@@ -346,13 +345,12 @@ pub struct GpuBlockLoadStats {
     pub blocks: usize,
     /// Streamed upload wall time (sum over the per-block loop).
     pub upload_ms: f64,
-    /// LoRA bake wall time, excluding the fired-yield walls (sync + sleep).
+    /// LoRA bake wall time, excluding the fired-yield walls (sync).
     pub bake_ms: f64,
     /// Yields that fired inside the bake (at most one per baked block).
     pub bake_syncs: u64,
-    /// Sleep charged inside the bake yields
-    /// (`bake_syncs * DEFAULT_YIELD_SLEEP_MS`, same fixed-constant rule as
-    /// [`StepPerf::yield_sleep_ms`]).
+    /// Always 0: the sleep inside a fired bake yield was removed (a yield is
+    /// now a pure sync barrier). Kept only for the `[MEASURE]` line shape.
     pub bake_sleep_ms: f64,
 }
 
@@ -1573,11 +1571,9 @@ pub fn bake_lora_into_gpu_blocks(
                 - t_yield.elapsed().as_secs_f64() * 1000.0)
                 .max(0.0);
             if yielded {
-                // Same fixed-constant sleep rule as `note_yield`: the sleep
-                // inside a fired yield is the scheduler's constant, the rest
-                // of the yield wall was sync.
+                // A fired yield is a pure sync barrier (no sleep), so only the
+                // sync count is charged.
                 stats.bake_syncs += 1;
-                stats.bake_sleep_ms += kokorin_backend::yield_sched::DEFAULT_YIELD_SLEEP_MS as f64;
             }
         }
     }
@@ -1856,19 +1852,16 @@ impl GpuDiTRunner {
     }
 
     /// Charges one completed `step_and_yield_hip` call to the step-perf
-    /// accumulator. The scheduler API merges the device sync and its fixed
-    /// `DEFAULT_YIELD_SLEEP_MS` sleep into one call, so a fired yield is
-    /// split as: measured wall minus the constant sleep → `yield_sync_ms`,
-    /// the constant → `yield_sleep_ms`. A call that did not fire costs
+    /// accumulator. A fired yield is a pure synchronize barrier — the former
+    /// fixed sleep was removed for raw GPU measurement — so the whole measured
+    /// wall is charged to `yield_sync_ms`. A call that did not fire costs
     /// nothing. Host-only bookkeeping — no extra syncs, no behavior change.
     pub fn note_yield(&mut self, wall: std::time::Duration, yielded: bool) {
         if !yielded {
             return;
         }
-        let sleep_ms = kokorin_backend::yield_sched::DEFAULT_YIELD_SLEEP_MS as f64;
         self.step_perf.yields += 1;
-        self.step_perf.yield_sleep_ms += sleep_ms;
-        self.step_perf.yield_sync_ms += (wall.as_secs_f64() * 1000.0 - sleep_ms).max(0.0);
+        self.step_perf.yield_sync_ms += wall.as_secs_f64() * 1000.0;
     }
 
     /// Explicitly synchronizes the stream or device and cleans up GPU resources.

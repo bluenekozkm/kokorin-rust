@@ -193,8 +193,6 @@ fn run_t2i_arm(config: &Config, hooks: &JobHooks, cancel: &CancelToken) {
     let mut denoise_loop = DenoiseLoop::new(DenoiseConfig {
         preview_every: 0,
         yield_every,
-        sleep_on_yield: false,
-        yield_sleep_ms: 10,
     });
     let t_denoise = std::time::Instant::now();
     denoise_loop
@@ -423,8 +421,6 @@ fn run_edit_arm(config: &Config, hooks: &JobHooks, cancel: &CancelToken) {
     let mut denoise_loop = DenoiseLoop::new(DenoiseConfig {
         preview_every: 0,
         yield_every,
-        sleep_on_yield: false,
-        yield_sleep_ms: 10,
     });
     let t_denoise = std::time::Instant::now();
     denoise_loop

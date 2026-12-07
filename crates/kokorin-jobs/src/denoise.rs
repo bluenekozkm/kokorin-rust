@@ -458,8 +458,6 @@ pub(crate) fn run_denoise_job_with(
     let mut denoise_loop = DenoiseLoop::new(DenoiseConfig {
         preview_every,
         yield_every,
-        sleep_on_yield: false,
-        yield_sleep_ms: 10,
     });
     let timesteps = scheduler.timesteps().to_vec();
 

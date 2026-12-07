@@ -235,8 +235,6 @@ fn test_denoise_loop_preview_cadence() {
     let config = DenoiseConfig {
         preview_every: 3,
         yield_every: 2,
-        sleep_on_yield: false,
-        yield_sleep_ms: 0,
     };
     let mut denoise_loop = DenoiseLoop::new(config);
     let cancel_token = CancelToken::new();
@@ -337,8 +335,6 @@ fn test_denoise_loop_with_dit_synthetic() {
     let mut loop_in_memory = DenoiseLoop::new(DenoiseConfig {
         preview_every: 2,
         yield_every: 2,
-        sleep_on_yield: false,
-        yield_sleep_ms: 0,
     });
 
     loop_in_memory
@@ -366,8 +362,6 @@ fn test_denoise_loop_with_dit_synthetic() {
     let mut loop_streaming = DenoiseLoop::new(DenoiseConfig {
         preview_every: 2,
         yield_every: 2,
-        sleep_on_yield: false,
-        yield_sleep_ms: 0,
     });
 
     loop_streaming
@@ -486,8 +480,6 @@ fn test_dit_denoise_40_steps_convergence_and_parity() {
     let mut loop_ref = DenoiseLoop::new(DenoiseConfig {
         preview_every: 1,
         yield_every: 4,
-        sleep_on_yield: false,
-        yield_sleep_ms: 0,
     });
 
     loop_ref
@@ -520,8 +512,6 @@ fn test_dit_denoise_40_steps_convergence_and_parity() {
     let mut loop_stream = DenoiseLoop::new(DenoiseConfig {
         preview_every: 1,
         yield_every: 4,
-        sleep_on_yield: false,
-        yield_sleep_ms: 0,
     });
 
     loop_stream

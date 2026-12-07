@@ -1,13 +1,13 @@
-/// Default yield cadence: one yield (synchronize + sleep) every 4 dispatches.
+/// Default yield cadence: one yield (synchronize) every 4 dispatches.
 pub const DEFAULT_YIELD_EVERY: u32 = 4;
 
-/// Default sleep duration in milliseconds when yielding (10 ms).
-pub const DEFAULT_YIELD_SLEEP_MS: u64 = 10;
-
-/// Cooperative GPU scheduler to prevent desktop session freezes and GPU watchdog resets.
+/// Dispatch-cadence scheduler that synchronizes the GPU every `yield_every`
+/// dispatch units (or once per denoise step).
 ///
-/// Yields execution every `yield_every` dispatch units (or once per denoise step)
-/// allowing the desktop compositor to receive GPU time slices.
+/// A fired yield is a pure stream/device synchronize — there is deliberately
+/// **no sleep**. The barrier keeps host and device in step and lets a
+/// cancellation check land between batches, but it never deliberately starves
+/// the GPU, so a measured run shows raw GPU duty cycles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct YieldScheduler {
     /// Number of steps between yield triggers (0 disables yielding).
@@ -59,8 +59,9 @@ impl YieldScheduler {
         self.counter = 0;
     }
 
-    /// Advances the step counter and, if a yield is triggered, synchronizes the device
-    /// (or provided stream) and sleeps for `DEFAULT_YIELD_SLEEP_MS` (10 ms).
+    /// Advances the step counter and, if a yield is triggered, synchronizes the
+    /// device (or provided stream). Pure barrier — no sleep, so the GPU is
+    /// never deliberately paused between dispatch batches.
     ///
     /// Returns `Ok(true)` if a yield occurred, `Ok(false)` otherwise.
     pub fn step_and_yield_hip(
@@ -76,7 +77,6 @@ impl YieldScheduler {
             let status = unsafe { crate::ffi::kokorin_hip_device_synchronize() };
             crate::ffi::check_hip_status(status, "kokorin_hip_device_synchronize")?;
         }
-        std::thread::sleep(std::time::Duration::from_millis(DEFAULT_YIELD_SLEEP_MS));
         Ok(true)
     }
 }

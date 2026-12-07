@@ -154,7 +154,7 @@ fn step_perf_head_sub_buckets_and_dq_counters_default_and_reset() {
 }
 
 #[test]
-fn note_yield_charges_only_fired_yields_and_splits_off_the_constant_sleep() {
+fn note_yield_charges_only_fired_yields_and_the_whole_wall_is_sync() {
     let mut runner = GpuDiTRunner::new(None);
 
     // A non-fired step_and_yield_hip call costs nothing.
@@ -163,26 +163,23 @@ fn note_yield_charges_only_fired_yields_and_splits_off_the_constant_sleep() {
     assert_eq!(runner.step_perf.yield_sync_ms, 0.0);
     assert_eq!(runner.step_perf.yield_sleep_ms, 0.0);
 
-    // A fired yield: the sleep is the scheduler's fixed 10 ms constant (the
-    // API merges sync + sleep into one call), the rest of the wall is sync.
+    // A fired yield is a pure synchronize barrier — the fixed sleep was
+    // removed for raw GPU measurement — so the whole measured wall is sync
+    // time and there is no sleep left to charge.
     runner.note_yield(Duration::from_millis(43), true);
     assert_eq!(runner.step_perf.yields, 1);
-    let sleep = runner.step_perf.yield_sleep_ms;
-    let sync = runner.step_perf.yield_sync_ms;
     assert!(
-        (sleep - 10.0).abs() < 1e-6,
-        "sleep must be the 10 ms constant, got {sleep}"
+        (runner.step_perf.yield_sync_ms - 43.0).abs() < 1e-3,
+        "sync must be the whole wall, got {}",
+        runner.step_perf.yield_sync_ms
     );
-    assert!(
-        (sync - 33.0).abs() < 1e-3,
-        "sync must be wall minus the constant sleep, got {sync}"
-    );
+    assert_eq!(runner.step_perf.yield_sleep_ms, 0.0);
 
-    // Sync wall never goes negative for a degenerate wall below the sleep.
+    // Fired yields accumulate; the sleep bucket stays zero.
     runner.note_yield(Duration::from_millis(2), true);
-    assert!(runner.step_perf.yield_sync_ms >= 33.0 - 1e-3);
     assert_eq!(runner.step_perf.yields, 2);
-    assert!((runner.step_perf.yield_sleep_ms - 20.0).abs() < 1e-6);
+    assert!(runner.step_perf.yield_sync_ms >= 43.0 + 2.0 - 1e-3);
+    assert_eq!(runner.step_perf.yield_sleep_ms, 0.0);
 }
 
 #[test]

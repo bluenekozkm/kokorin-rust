@@ -12,12 +12,8 @@ pub struct DenoiseConfig {
     /// Step cadence for preview generation (0 = off, 1 = every step).
     pub preview_every: usize,
     /// Ring-safety dispatch yield interval (default 4): one device
-    /// synchronize + sleep every N dispatch units.
+    /// synchronize every N dispatch units.
     pub yield_every: u32,
-    /// Whether to actually sleep on yield (false for pure CPU unit tests).
-    pub sleep_on_yield: bool,
-    /// Duration to sleep in milliseconds when yielding (default 10 ms).
-    pub yield_sleep_ms: u64,
 }
 
 impl Default for DenoiseConfig {
@@ -25,8 +21,6 @@ impl Default for DenoiseConfig {
         Self {
             preview_every: 1,
             yield_every: 4,
-            sleep_on_yield: false,
-            yield_sleep_ms: 10,
         }
     }
 }
@@ -79,7 +73,7 @@ impl DenoiseLoop {
     /// 1. Verifies `cancel_token.check()?` at step start (cooperative cancel).
     /// 2. Invokes `step_fn(step_idx, latents)` to obtain velocity prediction `v`.
     /// 3. Advances latents using `scheduler.step(&v, latents, step_idx)?`.
-    /// 4. Advances `yield_scheduler.step()` (and sleeps if `sleep_on_yield` is true).
+    /// 4. Advances `yield_scheduler.step()` (cadence counter; no sleep).
     /// 5. Invokes `preview_cb(step_idx, latents)` if `should_preview` is true.
     pub fn run<F, P>(
         &mut self,
@@ -108,10 +102,9 @@ impl DenoiseLoop {
             // 3. Scheduler integration step
             scheduler.step(&v, latents, step_idx)?;
 
-            // 4. Yield scheduler
-            if self.yield_scheduler.step() && self.config.sleep_on_yield {
-                std::thread::sleep(std::time::Duration::from_millis(self.config.yield_sleep_ms));
-            }
+            // 4. Advance the yield cadence counter. A fired yield is a pure
+            // synchronize barrier with no sleep, so the run stays raw.
+            self.yield_scheduler.step();
 
             // 5. Preview callback cadence
             if should_preview(step_idx, total_steps, self.config.preview_every) {
@@ -136,7 +129,7 @@ impl DenoiseLoop {
     /// - Checks cooperative cancellation (`cancel_token.check()?`).
     /// - Evaluates DiT velocity prediction `v` at `scheduler.timesteps()[step_idx]`.
     /// - Updates latents via `scheduler.step(&v, latents, step_idx)?`.
-    /// - Advances ring-safe `yield_scheduler` and sleeps if configured.
+    /// - Advances the ring-safe `yield_scheduler` (cadence counter; no sleep).
     /// - Triggers preview callback at configured cadence.
     #[allow(clippy::too_many_arguments)]
     pub fn run_dit<P>(

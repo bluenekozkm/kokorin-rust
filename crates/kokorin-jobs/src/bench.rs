@@ -505,8 +505,6 @@ pub fn run_bench(
         let mut denoise_loop = DenoiseLoop::new(DenoiseConfig {
             preview_every: 0,
             yield_every,
-            sleep_on_yield: false,
-            yield_sleep_ms: 10,
         });
         denoise_loop
             .run(

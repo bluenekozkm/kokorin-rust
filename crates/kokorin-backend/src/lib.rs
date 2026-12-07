@@ -46,4 +46,4 @@ pub use ops::{
 pub use stream::HipStream;
 pub use tile::{TileSpec, BAND_MIN_RESOLUTION, MAX_ELEMS_PER_DISPATCH};
 pub use transfer::{upload_file_range, DEFAULT_CHUNK_BYTES};
-pub use yield_sched::{YieldScheduler, DEFAULT_YIELD_EVERY, DEFAULT_YIELD_SLEEP_MS};
+pub use yield_sched::{YieldScheduler, DEFAULT_YIELD_EVERY};
