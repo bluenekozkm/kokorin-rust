@@ -641,6 +641,35 @@ pub fn run_edit_job(
         ));
     }
 
+    // Tail-trace diagnostic (KOKORIN_TAIL_TRACE): splits the step's `tail`
+    // interval — the wall between the DiT forward's `done_at` checkpoint and
+    // the perf line — into the forward return path (buffer drops, runner
+    // restore) and the job-layer emits, so a blocking tail names its owner
+    // instead of hiding in one bucket. Inert when the env knob is off.
+    let tail_trace = std::env::var("KOKORIN_TAIL_TRACE").is_ok_and(|v| {
+        matches!(v.as_str(), "1" | "true" | "yes" | "on")
+    });
+    if tail_trace {
+        hooks.emit(JobEvent::Log(
+            "[Denoise] tail tracing enabled (KOKORIN_TAIL_TRACE)".to_string(),
+        ));
+    }
+
+    // Per-stage GPU timing diagnostic (KOKORIN_TIMING): charges each bucket
+    // with a stream sync, so buckets hold GPU time rather than queue time.
+    // Mirrors the t2i route's knob; inert when the env knob is off.
+    let stage_timing = std::env::var("KOKORIN_TIMING").is_ok_and(|v| {
+        matches!(v.as_str(), "1" | "true" | "yes" | "on")
+    });
+    if stage_timing {
+        dit_model.set_stage_timing(true);
+        hooks.emit(JobEvent::Log(
+            "[Denoise] Per-stage GPU timing enabled (KOKORIN_TIMING); syncs at every bucket boundary"
+                .to_string(),
+        ));
+    }
+    let mut timing_prev = dit_model.stage_timing_report().unwrap_or_default();
+
     let previews = pipeline.run_denoise_steps(
         &mut target_latents,
         &hooks.cancel,
@@ -684,9 +713,15 @@ pub fn run_edit_job(
             )));
 
             let mut gpu_perf: Option<kokorin_dit::StepPerf> = None;
+            let mut t_fwd_ret: Option<std::time::Instant> = None;
             let v_pos = if hip {
                 match dit_model.forward_gpu(&streamer, &cond, t) {
                     Ok(v) => {
+                        // Tail-trace anchor #1: the instant `forward_gpu`
+                        // returned — everything between `done_at` and here is
+                        // the forward's own return path (buffer drops, runner
+                        // restore), everything after is job-layer glue.
+                        t_fwd_ret = Some(std::time::Instant::now());
                         gpu_perf = Some(dit_model.last_step_perf());
                         v
                     }
@@ -746,11 +781,59 @@ pub fn run_edit_job(
                 total_steps,
                 t_step.elapsed().as_secs_f32()
             )));
+            // Tail-trace anchor #2: the instant the "Step completed" emit
+            // returned (state mutex + tracing sink included).
+            let t_completed_emit = std::time::Instant::now();
+            // Per-stage GPU timing (KOKORIN_TIMING): sync-charged buckets,
+            // reported as the delta since the previous step's report.
+            if stage_timing {
+                let now = dit_model.stage_timing_report().unwrap_or_default();
+                let d = now.since(&timing_prev);
+                timing_prev = now;
+                hooks.emit(JobEvent::Log(format!(
+                    "[Timing] step {}: transfers {:.0} ms | norms {:.0} ms | qkv {:.0} ms | \
+                     qk+rope {:.0} ms | attn {:.0} ms | mlp {:.0} ms | final {:.0} ms | \
+                     measured {:.0} ms | blocks {} | launches {}",
+                    step_idx + 1,
+                    d.transfers_ms,
+                    d.norms_ms,
+                    d.qkv_ms,
+                    d.qk_rope_ms,
+                    d.attention_ms,
+                    d.mlp_ms,
+                    d.final_ms,
+                    d.total_ms(),
+                    d.blocks,
+                    d.launches
+                )));
+            }
             // Sync-free per-step breakdown collected inside kokorin-dit
             // (`StepPerf`; host Instant wraps only). The lazy buckets (txt
             // chain, scratch alloc/re-upload) are reported on step 1 only —
             // they are nonzero only there.
             if let Some(p) = gpu_perf.as_ref() {
+                // Tail-trace diagnostic: name the tail's owner before the perf
+                // line consumes it. `fwd_ret` is the forward's own return path
+                // (done_at -> forward_gpu return: buffer drops, runner
+                // restore); `emit` is the job-layer emit path (the "Step
+                // completed" log: state mutex + tracing sink).
+                if tail_trace {
+                    if let (Some(t_done), Some(t_ret)) = (p.done_at, t_fwd_ret) {
+                        let fwd_ret_ms =
+                            t_ret.saturating_duration_since(t_done).as_secs_f64() * 1000.0;
+                        let emit_ms = t_completed_emit
+                            .saturating_duration_since(t_ret)
+                            .as_secs_f64()
+                            * 1000.0;
+                        hooks.emit(JobEvent::Log(format!(
+                            "[Denoise][tail] step {}/{} fwd_ret={:.1}ms emit={:.1}ms",
+                            step_idx + 1,
+                            total_steps,
+                            fwd_ret_ms,
+                            emit_ms
+                        )));
+                    }
+                }
                 crate::perf::emit_step_perf(
                     hooks,
                     p,
