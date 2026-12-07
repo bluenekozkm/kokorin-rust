@@ -275,11 +275,12 @@ pub struct StepPerf {
     /// traffic of q8 residency (`hidden·hidden × 4 + hidden·inter × 3`
     /// elements per block; ~13.3 GiB at the reference class).
     pub dq_mat_mib: f64,
-    /// Host time inside the `dequant_q8_0` submits. Subset of
+    /// Host time inside the fused `dequant_q8_0_transpose_bf16` submits —
+    /// the whole dequant+transpose wall of each materialization. Subset of
     /// `materialize_ms`.
     pub dq_dequant_ms: f64,
-    /// Host time inside the `transpose_bf16` submits. Subset of
-    /// `materialize_ms`.
+    /// Always 0 since the fused kernel: there is no separate transpose
+    /// submit left. Kept only for the `[Denoise][perf]` line shape.
     pub dq_transpose_ms: f64,
     /// Host time inside the `dispatch_banded_gemm` submits across all block
     /// GEMMs (launch/submit cost, batched or per-band fallback). Subset of
@@ -499,17 +500,17 @@ pub fn load_tensor_transposed_gpu(
     let total_elements = in_features * out_features;
     if tensor.dtype() == GgmlDType::Q8_0 {
         let dev_raw = upload_packed_u8(payload, stream)?;
-        let mut dev_linear = GpuBuffer::<bf16>::alloc(total_elements)?;
-        kokorin_backend::dequant_q8_0(&dev_raw, &mut dev_linear, total_elements, stream)?;
-        drop(dev_raw);
         let mut dev_transposed = GpuBuffer::<bf16>::alloc(total_elements)?;
-        kokorin_backend::transpose_bf16(
-            &dev_linear,
+        // Fused one-pass kernel: no linear staging buffer, same bits as the
+        // old dequant-then-transpose pair.
+        kokorin_backend::dequant_q8_0_transpose_bf16(
+            &dev_raw,
             &mut dev_transposed,
             in_features,
             out_features,
             stream,
         )?;
+        drop(dev_raw);
         Ok(dev_transposed)
     } else {
         let f32_vals = tensor
@@ -770,10 +771,9 @@ impl Q8Weight {
 /// The 7 GEMM matrices keep their GGUF payload (~half the bf16 footprint);
 /// the two QK norm vectors are dequantized to bf16 at load (128 elements
 /// each — negligible). Each GEMM materializes its weight into the fixed
-/// `GpuDiTScratch` dequant workspace at step time with the same
-/// `dequant_q8_0` + `transpose_bf16` kernels the load path used, so the
-/// GEMM operands are bit-identical to the bf16-resident layout built from
-/// the same bytes.
+/// `GpuDiTScratch` dequant workspace at step time with the fused
+/// `dequant_q8_0_transpose_bf16` kernel, so the GEMM operands are
+/// bit-identical to the bf16-resident layout built from the same bytes.
 pub struct GpuBlockTensorsQ8 {
     pub block_idx: usize,
     pub attn_q: Q8Weight,
@@ -992,18 +992,26 @@ impl GpuBlockTensorsQ8 {
 /// GEMM's B operand.
 ///
 /// bf16-resident weights pass through untouched. Q8_0-resident weights run
-/// `dequant_q8_0` into the linear staging half of the fixed scratch workspace
-/// and `transpose_bf16` into the transposed half — the exact kernels the load
-/// path used, so the bits match the bf16-resident layout for the same file.
+/// the fused `dequant_q8_0_transpose_bf16` kernel: raw Q8_0 bytes straight
+/// into the transposed half of the fixed scratch workspace in one pass — the
+/// linear staging matrix never exists, so the payload is touched once
+/// instead of three times (and one launch replaces two). Same dequant math
+/// and bf16 store rounding as the old two-kernel path, so the bits match
+/// the bf16-resident layout for the same file.
 /// Later GEMMs simply overwrite the workspace: dispatches on one stream are
 /// ordered, so there is no race and no per-step hipMalloc/hipFree.
 ///
-/// The Q8 branch charges the step-perf dequant counters: one call,
-/// the bf16 bytes it writes, and the two submits timed separately — the
-/// per-call host cost split (dequant vs transpose) is what disambiguates a
-/// blocking submit from a plain expensive one on the next serve run.
+/// The Q8 branch charges the step-perf dequant counters: one call, the
+/// bf16 bytes it writes, and the submit timed — the fused kernel has a
+/// single wall, charged to `dq_dequant_ms` (`dq_transpose_ms` stays 0).
+///
+/// Temporary drill knob (`KOKORIN_SKIP_DQ`): when set, the Q8 branch skips
+/// the fused submit so an A/B run measures its marginal GPU cost inside the
+/// blocks phase. Counters still record the skipped work; weights become
+/// stale — timing only, never production.
+static SKIP_DQ_DRILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn materialize_weight<'a>(
-    d_w_lin: &'a mut Option<GpuBuffer<bf16>>,
     d_w_t: &'a mut Option<GpuBuffer<bf16>>,
     source: WeightSource<'a>,
     stream: Option<&HipStream>,
@@ -1013,14 +1021,6 @@ fn materialize_weight<'a>(
         WeightSource::Ready(ready) => Ok(ready),
         WeightSource::Q8(w) => {
             let n = w.elements();
-            let Some(lin) = d_w_lin.as_mut() else {
-                return Err(BackendError::AllocationFailed {
-                    bytes: n * std::mem::size_of::<bf16>(),
-                    reason: "Q8-resident block needs the dequant workspace, but it was \
-                             never allocated in GpuDiTScratch"
-                        .to_string(),
-                });
-            };
             let Some(t) = d_w_t.as_mut() else {
                 return Err(BackendError::AllocationFailed {
                     bytes: n * std::mem::size_of::<bf16>(),
@@ -1029,28 +1029,36 @@ fn materialize_weight<'a>(
                         .to_string(),
                 });
             };
-            if lin.len() < n || t.len() < n {
+            if t.len() < n {
                 return Err(BackendError::BufferSizeMismatch {
                     expected: n,
-                    actual: lin.len().min(t.len()),
+                    actual: t.len(),
                 });
             }
+            if *SKIP_DQ_DRILL.get_or_init(|| std::env::var_os("KOKORIN_SKIP_DQ").is_some()) {
+                perf.dq_mat_calls += 1;
+                perf.dq_mat_mib += (n * std::mem::size_of::<bf16>()) as f64 / (1024.0 * 1024.0);
+                return Ok(t);
+            }
             let t_dq = Instant::now();
-            kokorin_backend::dequant_q8_0(&w.raw, lin, n, stream)?;
-            let dq_wall = t_dq.elapsed();
-            let t_tr = Instant::now();
-            kokorin_backend::transpose_bf16(lin, t, w.in_features, w.out_features, stream)?;
+            kokorin_backend::dequant_q8_0_transpose_bf16(
+                &w.raw,
+                t,
+                w.in_features,
+                w.out_features,
+                stream,
+            )?;
+            let wall = t_dq.elapsed();
             perf.dq_mat_calls += 1;
             perf.dq_mat_mib += (n * std::mem::size_of::<bf16>()) as f64 / (1024.0 * 1024.0);
-            perf.dq_dequant_ms += dq_wall.as_secs_f64() * 1000.0;
-            perf.dq_transpose_ms += t_tr.elapsed().as_secs_f64() * 1000.0;
+            perf.dq_dequant_ms += wall.as_secs_f64() * 1000.0;
             Ok(t)
         }
     }
 }
 
 /// Allocates the dequant-on-demand workspace if the scratch does not already
-/// hold one of at least `elements` bf16 values per buffer. Called once per
+/// hold one of at least `elements` bf16 values. Called once per
 /// step from `ensure_scratch`; `forward_block_gpu` re-checks so a direct
 /// block call with Q8 weights still works.
 fn ensure_dequant_workspace(
@@ -1058,16 +1066,15 @@ fn ensure_dequant_workspace(
     elements: usize,
 ) -> Result<(), BackendError> {
     if scratch.dequant_workspace_elements < elements {
-        scratch.d_w_lin = Some(GpuBuffer::<bf16>::alloc(elements)?);
         scratch.d_w_t = Some(GpuBuffer::<bf16>::alloc(elements)?);
         scratch.dequant_workspace_elements = elements;
     }
     Ok(())
 }
 
-/// bf16 elements per dequant-workspace buffer for a block: every GEMM weight
-/// is `[out, in]` with both dims in `{hidden_dim, intermediate_dim}`, so the
-/// largest operand is `hidden_dim * max(hidden_dim, intermediate_dim)`
+/// bf16 elements of the dequant-workspace buffer for a block: every GEMM
+/// weight is `[out, in]` with both dims in `{hidden_dim, intermediate_dim}`,
+/// so the largest operand is `hidden_dim * max(hidden_dim, intermediate_dim)`
 /// (4096 × 12288 = 100.7 MB bf16 at the reference class).
 pub fn dequant_workspace_size(hidden_dim: usize, intermediate_dim: usize) -> usize {
     hidden_dim * hidden_dim.max(intermediate_dim)
@@ -1724,12 +1731,11 @@ pub struct GpuDiTScratch {
     /// re-transposed once per transformer block (~32.9 MB).
     pub d_attn_kt: GpuBuffer<bf16>,
     /// Q8_0 dequant-on-demand workspace (`memory.dit_weight_residency = "q8"`
-    /// only): linear `[out, in]` staging and transposed `[in, out]` GEMM
-    /// operand, each sized for the block's largest matrix. Every GEMM
-    /// materializes its weight here; the next GEMM overwrites it in stream
-    /// order, so one fixed pair serves all 7 weights × 32 blocks with no
-    /// per-step hipMalloc/hipFree.
-    pub d_w_lin: Option<GpuBuffer<bf16>>,
+    /// only): the transposed `[in, out]` GEMM operand, sized for the block's
+    /// largest matrix. The fused dequant+transpose kernel writes it directly
+    /// (no linear staging buffer); every GEMM materializes its weight here
+    /// and the next GEMM overwrites it in stream order, so one fixed buffer
+    /// serves all 7 weights × 32 blocks with no per-step hipMalloc/hipFree.
     pub d_w_t: Option<GpuBuffer<bf16>>,
     /// bf16 elements each workspace buffer currently holds; `0` = no
     /// workspace (bf16-resident weights never need one).
@@ -2205,13 +2211,10 @@ impl GpuDiTRunner {
                 GpuBuffer::<bf16>::alloc(num_heads * band_rows.min(num_tokens) * num_tokens)?;
             let d_attn_kt = GpuBuffer::<bf16>::alloc(num_tokens * hidden_dim)?;
 
-            let (d_w_lin, d_w_t) = if dequant_workspace_elements > 0 {
-                (
-                    Some(GpuBuffer::<bf16>::alloc(dequant_workspace_elements)?),
-                    Some(GpuBuffer::<bf16>::alloc(dequant_workspace_elements)?),
-                )
+            let d_w_t = if dequant_workspace_elements > 0 {
+                Some(GpuBuffer::<bf16>::alloc(dequant_workspace_elements)?)
             } else {
-                (None, None)
+                None
             };
 
             // The decode tile plan is layout-derived like the prefill table:
@@ -2253,7 +2256,6 @@ impl GpuDiTRunner {
                 d_attn_tiles,
                 d_attn_s,
                 d_attn_kt,
-                d_w_lin,
                 d_w_t,
                 dequant_workspace_elements,
                 attn_bands: plan.bands,
@@ -2477,7 +2479,6 @@ impl GpuDiTRunner {
 
         let t_mat = Instant::now();
         let w_q = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::AttnQ),
             self.stream.as_ref(),
@@ -2489,7 +2490,6 @@ impl GpuDiTRunner {
         self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
         let t_mat = Instant::now();
         let w_k = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::AttnK),
             self.stream.as_ref(),
@@ -2501,7 +2501,6 @@ impl GpuDiTRunner {
         self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
         let t_mat = Instant::now();
         let w_v = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::AttnV),
             self.stream.as_ref(),
@@ -2688,7 +2687,6 @@ impl GpuDiTRunner {
         // 6. Attn out GEMM on GPU (to_out.0; Dropout(0) is identity).
         let t_mat = Instant::now();
         let w_out = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::AttnOut),
             self.stream.as_ref(),
@@ -2736,7 +2734,6 @@ impl GpuDiTRunner {
         let inter_u32 = intermediate_dim as u32;
         let t_mat = Instant::now();
         let w_gate = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::MlpGate),
             self.stream.as_ref(),
@@ -2755,7 +2752,6 @@ impl GpuDiTRunner {
         self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
         let t_mat = Instant::now();
         let w_proj = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::MlpProj),
             self.stream.as_ref(),
@@ -2784,7 +2780,6 @@ impl GpuDiTRunner {
         // 11. FFN down banded GEMM on GPU.
         let t_mat = Instant::now();
         let w_down = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::MlpDown),
             self.stream.as_ref(),
@@ -3092,7 +3087,6 @@ impl GpuDiTRunner {
         //    staging (scattered into the full-sequence V tail below).
         let t_mat = Instant::now();
         let w_q = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::AttnQ),
             self.stream.as_ref(),
@@ -3104,7 +3098,6 @@ impl GpuDiTRunner {
         self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
         let t_mat = Instant::now();
         let w_k = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::AttnK),
             self.stream.as_ref(),
@@ -3116,7 +3109,6 @@ impl GpuDiTRunner {
         self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
         let t_mat = Instant::now();
         let w_v = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::AttnV),
             self.stream.as_ref(),
@@ -3281,7 +3273,6 @@ impl GpuDiTRunner {
         // 8. Attn out GEMM + gated residual over the target rows.
         let t_mat = Instant::now();
         let w_out = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::AttnOut),
             self.stream.as_ref(),
@@ -3327,7 +3318,6 @@ impl GpuDiTRunner {
         let inter_u32 = intermediate_dim as u32;
         let t_mat = Instant::now();
         let w_gate = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::MlpGate),
             self.stream.as_ref(),
@@ -3346,7 +3336,6 @@ impl GpuDiTRunner {
         self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
         let t_mat = Instant::now();
         let w_proj = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::MlpProj),
             self.stream.as_ref(),
@@ -3375,7 +3364,6 @@ impl GpuDiTRunner {
         )?;
         let t_mat = Instant::now();
         let w_down = materialize_weight(
-            &mut scratch.d_w_lin,
             &mut scratch.d_w_t,
             block.weight(BlockWeightKind::MlpDown),
             self.stream.as_ref(),

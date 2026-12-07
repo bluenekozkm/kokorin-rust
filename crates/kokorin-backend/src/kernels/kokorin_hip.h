@@ -74,6 +74,9 @@ int kokorin_hip_dequant_q8_0(const void* raw_q8, void* out_bf16, size_t num_elem
 int kokorin_hip_dequant_q8_0_f32(const void* raw_q8, float* out_f32, size_t num_elements, void* stream);
 int kokorin_hip_requant_q8_band(const void* staging_f32, void* dst_q8, size_t band_rows, size_t cols, void* stream);
 int kokorin_hip_transpose_bf16(const void* in, void* out, int width, int height, void* stream);
+// Fused Q8_0 dequant + transpose: raw Q8_0 bytes -> transposed bf16 matrix
+// [in_features, out_features], one pass (no linear staging buffer).
+int kokorin_hip_dequant_q8_0_transpose_bf16(const void* raw_q8, void* out_bf16, int in_features, int out_features, void* stream);
 
 // Normalization & modulation
 int kokorin_hip_rmsnorm_bf16(const void* x, const void* weight, void* out, int num_tokens, int hidden_dim, float eps, void* stream);

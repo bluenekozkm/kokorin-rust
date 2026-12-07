@@ -2,7 +2,7 @@ use crate::error::BackendError;
 use crate::ffi::{
     check_hip_status, kokorin_hip_add_bf16, kokorin_hip_add_bias_cols_bf16, kokorin_hip_add_f32,
     kokorin_hip_axpy_bf16, kokorin_hip_dequant_q8_0, kokorin_hip_dequant_q8_0_f32,
-    kokorin_hip_scale_bf16, kokorin_hip_transpose_bf16,
+    kokorin_hip_dequant_q8_0_transpose_bf16, kokorin_hip_scale_bf16, kokorin_hip_transpose_bf16,
 };
 use crate::guard::DispatchGuard;
 use crate::memory::GpuBuffer;
@@ -244,6 +244,50 @@ pub fn transpose_bf16(
         )
     };
     check_hip_status(status, "transpose_bf16")
+}
+
+/// Fused Q8_0 dequant + transpose: reads raw Q8_0 bytes and writes the
+/// transposed bf16 matrix `[in_features, out_features]` in one pass — the
+/// linear staging matrix never exists, so the payload is touched once
+/// instead of three times. Bit-identical to `dequant_q8_0` + `transpose_bf16`
+/// (same `d * float(q)` math and bf16 store rounding), one launch instead
+/// of two.
+///
+/// `in_features` must be a positive multiple of 32 (Q8_0 superblocks run
+/// along rows); `out_features` may be any positive size — boundary tiles are
+/// bounds-guarded.
+pub fn dequant_q8_0_transpose_bf16(
+    raw_q8: &GpuBuffer<u8>,
+    out: &mut GpuBuffer<bf16>,
+    in_features: usize,
+    out_features: usize,
+    stream: Option<&HipStream>,
+) -> Result<(), BackendError> {
+    let num_elements = in_features * out_features;
+    let expected_bytes = (num_elements / 32) * 34;
+    if in_features == 0 || out_features == 0 || !in_features.is_multiple_of(32) {
+        return Err(BackendError::BufferSizeMismatch {
+            expected: num_elements,
+            actual: raw_q8.len().min(out.len()),
+        });
+    }
+    if raw_q8.len() < expected_bytes || out.len() < num_elements {
+        return Err(BackendError::BufferSizeMismatch {
+            expected: expected_bytes.max(num_elements),
+            actual: raw_q8.len().min(out.len()),
+        });
+    }
+    let stream_raw = stream.map_or(std::ptr::null_mut(), |s| s.as_raw());
+    let status = unsafe {
+        kokorin_hip_dequant_q8_0_transpose_bf16(
+            raw_q8.as_raw_ptr(),
+            out.as_raw_mut_ptr(),
+            in_features as c_int,
+            out_features as c_int,
+            stream_raw,
+        )
+    };
+    check_hip_status(status, "dequant_q8_0_transpose_bf16")
 }
 
 /// Evaluates 3x3 convolution with padding 1 on GPU in fp32.

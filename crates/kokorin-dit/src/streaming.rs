@@ -596,10 +596,10 @@ impl<'a> BlockStreamer<'a> {
         total
     }
 
-    /// Dequant-workspace size for the Q8-resident step path, in bytes:
-    /// two bf16 buffers of `hidden_dim * max(hidden, intermediate)`
-    /// elements (`gpu::dequant_workspace_size`), derived header-only from
-    /// the projection tensors. Zero when the shapes cannot be derived (the
+    /// Dequant-workspace size for the Q8-resident step path, in bytes: one
+    /// bf16 buffer of `hidden_dim * max(hidden, intermediate)` elements
+    /// (`gpu::dequant_workspace_size`), derived header-only from the
+    /// projection tensors. Zero when the shapes cannot be derived (the
     /// plan builder then only loses the workspace slack — the guards err on
     /// the small side only for this documented term).
     pub fn dequant_workspace_bytes(&self) -> u64 {
@@ -633,7 +633,7 @@ impl<'a> BlockStreamer<'a> {
         let Some((hidden, inter)) = dims else {
             return 0;
         };
-        (crate::gpu::dequant_workspace_size(hidden, inter) * std::mem::size_of::<half::bf16>() * 2)
+        (crate::gpu::dequant_workspace_size(hidden, inter) * std::mem::size_of::<half::bf16>())
             as u64
     }
 

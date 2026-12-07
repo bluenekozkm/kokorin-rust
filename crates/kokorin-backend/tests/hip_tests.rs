@@ -503,6 +503,84 @@ fn test_hip_dequant_q8_0_and_transpose_correctness() {
 
 #[test]
 #[ignore]
+fn test_hip_dequant_q8_0_transpose_fused_parity() {
+    let _lock = gpu_test_lock();
+    let dev = HipDevice::first().expect("HipDevice::first");
+    dev.set_current().expect("set_current");
+
+    // Tile-boundary coverage: out_features is not a multiple of the 128-row
+    // tile, in_features is a multiple of 32 (Q8 superblocks) but not of the
+    // other tile edges; the third case is a clean multiple of both.
+    for &(in_features, out_features) in &[
+        (96usize, 300usize),
+        (256, 350),
+        (1024, 512),
+    ] {
+        let elements = in_features * out_features;
+        let blocks = elements / 32;
+
+        // Deterministic pseudo-random Q8_0 payload: scales cycle through a
+        // few half values (including zero), quantized bytes from an LCG.
+        let scales = [0x3800u16, 0x4000, 0x3C00, 0x0000]; // 0.5, 2.0, 1.0, 0.0
+        let mut raw = Vec::with_capacity(blocks * 34);
+        let mut state = 12345u32;
+        for b in 0..blocks {
+            let bits = scales[b % scales.len()];
+            raw.extend_from_slice(&bits.to_le_bytes());
+            for _ in 0..32 {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                raw.push(((state >> 24) & 0xFF) as u8);
+            }
+        }
+
+        let dev_raw = GpuBuffer::from_host_slice(&raw).expect("upload raw q8");
+
+        // Reference: the two-kernel path — dequant to the linear matrix
+        // `[out_features, in_features]`, then transpose to `[in_features,
+        // out_features]`.
+        let mut lin = GpuBuffer::<bf16>::alloc(elements).expect("alloc lin");
+        kokorin_backend::dequant_q8_0(&dev_raw, &mut lin, elements, None).expect("dequant_q8_0");
+        let mut t_ref = GpuBuffer::<bf16>::alloc(elements).expect("alloc t_ref");
+        kokorin_backend::transpose_bf16(&lin, &mut t_ref, in_features, out_features, None)
+            .expect("transpose_bf16");
+
+        // Fused: one pass straight into the transposed matrix.
+        let mut t_fused = GpuBuffer::<bf16>::alloc(elements).expect("alloc t_fused");
+        kokorin_backend::dequant_q8_0_transpose_bf16(
+            &dev_raw,
+            &mut t_fused,
+            in_features,
+            out_features,
+            None,
+        )
+        .expect("dequant_q8_0_transpose_bf16");
+
+        let ref_host = t_ref.to_vec().expect("download t_ref");
+        let fused_host = t_fused.to_vec().expect("download t_fused");
+        assert_eq!(
+            ref_host.len(),
+            fused_host.len(),
+            "shape mismatch for {in_features}x{out_features}"
+        );
+        let mismatches = ref_host
+            .iter()
+            .zip(fused_host.iter())
+            .filter(|&(a, b)| a != b)
+            .count();
+        assert_eq!(
+            mismatches, 0,
+            "fused kernel differs from the two-kernel path at {mismatches} elements \
+             for {in_features}x{out_features}"
+        );
+        println!(
+            "[TEST] fused dequant+transpose {in_features}x{out_features}: bit-identical \
+             to dequant_q8_0 + transpose_bf16"
+        );
+    }
+}
+
+#[test]
+#[ignore]
 fn test_hip_vae_conv2d_parity() {
     let _lock = gpu_test_lock();
     let dev = HipDevice::first().expect("HipDevice::first should succeed");

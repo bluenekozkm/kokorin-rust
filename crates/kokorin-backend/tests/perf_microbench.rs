@@ -49,7 +49,7 @@ fn bench_ms(
     reps: usize,
     stream: &HipStream,
     mut launch: impl FnMut() -> Result<(), BackendError>,
-) {
+) -> f64 {
     launch().expect("warmup launch");
     sync(stream);
     let start = Instant::now();
@@ -59,6 +59,7 @@ fn bench_ms(
     sync(stream);
     let per = start.elapsed().as_secs_f64() * 1000.0 / reps as f64;
     println!("{label}: {per:.3} ms per rep");
+    per
 }
 
 /// One banded GEMM (rows `m`) as `m / band_height` guarded launches.
@@ -1163,7 +1164,8 @@ fn bench_attention_materialized_share() {
 }
 
 /// Per-GEMM tax of the Q8-resident weight residency (`memory
-/// .dit_weight_residency = "q8"`): `dequant_q8_0` + `transpose_bf16` over one
+/// .dit_weight_residency = "q8"`): the fused `dequant_q8_0_transpose_bf16`
+/// kernel against the old `dequant_q8_0` + `transpose_bf16` pair over one
 /// weight matrix into the fixed workspace, at the two reference operand
 /// shapes. These are the exact unguarded load-path kernels the residency
 /// re-runs per GEMM; elementwise over ~100 MB max, so dispatch cost stays
@@ -1184,8 +1186,8 @@ fn bench_q8_dequant_transpose_on_demand() {
         let raw = GpuBuffer::from_host_slice(&raw_host).expect("alloc raw q8 bytes");
         let mut lin = GpuBuffer::<bf16>::alloc(elements).expect("alloc workspace lin");
         let mut t = GpuBuffer::<bf16>::alloc(elements).expect("alloc workspace t");
-        bench_ms(
-            &format!("dequant+transpose {name} (q8-residency per-GEMM tax)"),
+        let old_ms = bench_ms(
+            &format!("dequant+transpose {name} (two-kernel path)"),
             50,
             &stream,
             || {
@@ -1198,6 +1200,27 @@ fn bench_q8_dequant_transpose_on_demand() {
                     Some(&stream),
                 )
             },
+        );
+        let fused_ms = bench_ms(
+            &format!("dequant+transpose {name} (fused kernel)"),
+            50,
+            &stream,
+            || {
+                kokorin_backend::dequant_q8_0_transpose_bf16(
+                    &raw,
+                    &mut t,
+                    in_features,
+                    out_features,
+                    Some(&stream),
+                )
+            },
+        );
+        println!(
+            "fused vs two-kernel {name}: {:.3} ms -> {:.3} ms ({:.2}x, -{:.1}%)",
+            old_ms,
+            fused_ms,
+            old_ms / fused_ms,
+            (1.0 - fused_ms / old_ms) * 100.0
         );
     }
 }

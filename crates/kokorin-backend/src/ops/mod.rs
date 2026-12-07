@@ -20,8 +20,8 @@ pub use attention::{
 pub use elementwise::{
     add_bf16_band, add_bias_cols_bf16_offset, add_f32, avgdown3d_f32, axpy_bf16_band,
     band_extract_f32, band_scatter_f32, conv2d_1x1_f32, conv2d_3x3_pad1_f32,
-    conv2d_3x3_stride2_f32, dequant_q8_0, dequant_q8_0_f32, dupup3d_f32, scale_bf16,
-    transpose_bf16, upsample2x_f32,
+    conv2d_3x3_stride2_f32, dequant_q8_0, dequant_q8_0_f32, dequant_q8_0_transpose_bf16,
+    dupup3d_f32, scale_bf16, transpose_bf16, upsample2x_f32,
 };
 pub use gemm::{
     gemm_bf16, gemm_bf16_band, gemm_bf16_band_batched, gemm_bf16_band_offset, gemm_f32_band_offset,

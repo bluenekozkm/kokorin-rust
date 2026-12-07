@@ -170,6 +170,16 @@ extern "C" {
         stream: *mut c_void,
     ) -> c_int;
 
+    /// Fused Q8_0 dequant + transpose: raw Q8_0 bytes straight into the
+    /// transposed `[in_features, out_features]` bf16 matrix, one pass.
+    pub fn kokorin_hip_dequant_q8_0_transpose_bf16(
+        raw_q8: *const c_void,
+        out_bf16: *mut c_void,
+        in_features: c_int,
+        out_features: c_int,
+        stream: *mut c_void,
+    ) -> c_int;
+
     pub fn kokorin_hip_rmsnorm_bf16(
         x: *const c_void,
         weight: *const c_void,
