@@ -30,6 +30,11 @@ use std::time::Instant;
 pub struct DitModel {
     pub config: DitConfig,
     pub weights: DitWeights,
+    /// Job-invariant head rows (temb(0) + its modulation row), computed once
+    /// at construction. Valid for the model's whole life: the head weights
+    /// never change afterwards (LoRA only touches blocks), so every denoise
+    /// step — and every cfg forward — reuses them instead of recomputing.
+    pub head_consts: crate::modulation::HeadConsts,
     /// Optional owned blocks (for in-memory CPU reference execution).
     pub blocks: Vec<crate::streaming::DitBlockTensors>,
     pub runner: Option<GpuDiTRunner>,
@@ -81,9 +86,11 @@ impl DitModel {
         for block in &blocks {
             check_block_shapes(block, &config)?;
         }
+        let head_consts = crate::modulation::HeadConsts::new(&weights, &config);
         Ok(Self {
             config,
             weights,
+            head_consts,
             blocks,
             runner: None,
             uncond_runner: None,
@@ -117,9 +124,11 @@ impl DitModel {
             blocks.push(block);
         }
 
+        let head_consts = crate::modulation::HeadConsts::new(&weights, &config);
         Ok(Self {
             config,
             weights,
+            head_consts,
             blocks,
             runner: None,
             uncond_runner: None,
@@ -149,9 +158,11 @@ impl DitModel {
             config.out_channels,
             config.context_dim,
         )?;
+        let head_consts = crate::modulation::HeadConsts::new(&weights, &config);
         Ok(Self {
             config,
             weights,
+            head_consts,
             blocks: Vec::new(),
             runner: None,
             uncond_runner: None,

@@ -169,6 +169,88 @@ pub fn compute_modulation_row(
     (scale_attn, gate_attn, scale_mlp, gate_mlp)
 }
 
+/// One modulation row: the four chunks `[scale_attn, gate_attn, scale_mlp,
+/// gate_mlp]`, each `hidden_dim` values long, gates post-tanh — one row of
+/// what [`compute_modulation_params`] produces per timestep row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModRow {
+    pub scale_attn: Vec<f32>,
+    pub gate_attn: Vec<f32>,
+    pub scale_mlp: Vec<f32>,
+    pub gate_mlp: Vec<f32>,
+}
+
+/// Job-invariant head constants: the temb(0) row and its modulation row.
+///
+/// Both depend only on the head weights (`time_linear_1/2`, `modulation`),
+/// which never change after model construction — LoRA only touches blocks.
+/// Computing them once per model removes the t=0 work (sinusoid + the two
+/// temb GEMVs + half of the shared modulation MLP) from every denoise step
+/// and every cfg forward; the head runs while the GPU is idle, so the host
+/// saving lands directly on wall time.
+#[derive(Clone, Debug)]
+pub struct HeadConsts {
+    /// temb(0) row (`hidden_dim` values).
+    pub temb_zero: Vec<f32>,
+    /// Modulation row of temb(0) — the `t = 0` half of `ModulationParams`.
+    pub mod_zero: ModRow,
+}
+
+impl HeadConsts {
+    /// Computes the constant head rows from the head weights. Mirrors the
+    /// per-step head computation exactly, with `t = 0` fixed.
+    pub fn new(weights: &crate::weights::DitWeights, config: &crate::model::DitConfig) -> Self {
+        let temb_zero = compute_timestep_embedding(
+            0.0,
+            &weights.time_linear_1,
+            &weights.time_linear_2,
+            config.hidden_dim,
+            config.time_embed_dim,
+            config.time_max_period,
+            config.time_factor,
+        );
+        let (scale_attn, gate_attn, scale_mlp, gate_mlp) =
+            compute_modulation_row(&temb_zero, &weights.modulation, config.hidden_dim);
+        Self {
+            temb_zero,
+            mod_zero: ModRow {
+                scale_attn,
+                gate_attn,
+                scale_mlp,
+                gate_mlp,
+            },
+        }
+    }
+
+    /// Full [`ModulationParams`] for a sampled-timestep temb row: row0 from
+    /// `temb_t`, row1 the cached `t = 0` row — identical to
+    /// `compute_modulation_params(temb_t, &self.temb_zero, ...)`.
+    pub fn modulation_params(
+        &self,
+        temb_t: &[f32],
+        modulation_weight: &[f32],
+        hidden_dim: usize,
+    ) -> ModulationParams {
+        let (scale_attn0, gate_attn0, scale_mlp0, gate_mlp0) =
+            compute_modulation_row(temb_t, modulation_weight, hidden_dim);
+        let mut out = ModulationParams {
+            scale_attn: Vec::with_capacity(2 * hidden_dim),
+            gate_attn: Vec::with_capacity(2 * hidden_dim),
+            scale_mlp: Vec::with_capacity(2 * hidden_dim),
+            gate_mlp: Vec::with_capacity(2 * hidden_dim),
+        };
+        out.scale_attn.extend_from_slice(&scale_attn0);
+        out.scale_attn.extend_from_slice(&self.mod_zero.scale_attn);
+        out.gate_attn.extend_from_slice(&gate_attn0);
+        out.gate_attn.extend_from_slice(&self.mod_zero.gate_attn);
+        out.scale_mlp.extend_from_slice(&scale_mlp0);
+        out.scale_mlp.extend_from_slice(&self.mod_zero.scale_mlp);
+        out.gate_mlp.extend_from_slice(&gate_mlp0);
+        out.gate_mlp.extend_from_slice(&self.mod_zero.gate_mlp);
+        out
+    }
+}
+
 /// Runs the shared modulation MLP on both timestep rows and lays out the
 /// per-block parameters.
 ///

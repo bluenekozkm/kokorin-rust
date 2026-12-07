@@ -45,14 +45,41 @@ pub fn linear(x: &[f32], weight: &[f32], in_features: usize, out_features: usize
 
         for i in 0..out_features {
             let w_offset = i * in_features;
-            let mut sum = 0.0f32;
-            for j in 0..in_features {
-                sum += x_slice[j] * weight[w_offset + j];
-            }
-            out[out_offset + i] = sum;
+            out[out_offset + i] = dot(x_slice, &weight[w_offset..w_offset + in_features]);
         }
     }
     out
+}
+
+/// Dot product of two equal-length slices.
+///
+/// Eight independent partial accumulators break the serial reduction chain
+/// so the loop vectorizes (and at worst interleaves scalar FMAs); the final
+/// fold is a fixed-order horizontal sum plus the scalar tail. Reassociation
+/// changes the low-order bits relative to a plain left-to-right sum — every
+/// consumer compares with tolerances.
+fn dot(x: &[f32], w: &[f32]) -> f32 {
+    assert_eq!(x.len(), w.len());
+    let mut acc = [0.0f32; 8];
+    let n8 = x.len() / 8;
+    for c in 0..n8 {
+        let b = c * 8;
+        acc[0] += x[b] * w[b];
+        acc[1] += x[b + 1] * w[b + 1];
+        acc[2] += x[b + 2] * w[b + 2];
+        acc[3] += x[b + 3] * w[b + 3];
+        acc[4] += x[b + 4] * w[b + 4];
+        acc[5] += x[b + 5] * w[b + 5];
+        acc[6] += x[b + 6] * w[b + 6];
+        acc[7] += x[b + 7] * w[b + 7];
+    }
+    let mut total =
+        acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+    let tail = n8 * 8;
+    for j in tail..x.len() {
+        total += x[j] * w[j];
+    }
+    total
 }
 
 /// Affine-free LayerNorm over rows of `hidden_dim`: `(x - mean) / std`.

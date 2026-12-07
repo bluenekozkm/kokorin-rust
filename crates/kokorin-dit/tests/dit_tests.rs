@@ -9,8 +9,8 @@ use kokorin_dit::{
     build_rope_tables, compute_modulation_params, compute_timestep_embedding, gelu_tanh,
     layer_norm, mask_allowed, rms_norm_zero_centered, silu, sinusoidal_timestep_embedding,
     swiglu_mlp, BlockStreamer, DitBlock, DitBlockTensors, DitConditioning, DitConfig, DitError,
-    DitModel, JointLayout, LoraLayer, ModulationParams, RopeTables, TIME_EMBED_DIM, TIME_FACTOR,
-    TIME_MAX_PERIOD,
+    DitModel, DitWeights, HeadConsts, JointLayout, LoraLayer, ModulationParams, RopeTables,
+    TIME_EMBED_DIM, TIME_FACTOR, TIME_MAX_PERIOD,
 };
 use kokorin_gguf::testutil::{create_dummy_dit_gguf, create_dummy_dit_gguf_q8_blocks};
 use kokorin_gguf::GgufFile;
@@ -508,6 +508,76 @@ fn modulation_rows() {
         assert!((emb[i] - 1.0f32).abs() < 1e-6);
         assert!(emb[TIME_EMBED_DIM / 2 + i].abs() < 1e-6);
     }
+}
+
+// ---------------------------------------------------------------------------
+// head-consts cache (job-invariant t = 0 head rows)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn head_consts_cache_matches_per_step_computation() {
+    let hidden = 64usize;
+    let weights = DitWeights {
+        img_in: vec![0.01; hidden * 64],
+        txt_norm: vec![0.0; 64],
+        txt_in_in: vec![0.01; hidden * 64],
+        txt_in_out: vec![0.01; hidden * hidden],
+        time_linear_1: vec![0.01; hidden * TIME_EMBED_DIM],
+        time_linear_2: vec![0.01; hidden * hidden],
+        modulation: vec![0.01; 4 * hidden * hidden],
+        norm_out_linear: vec![0.01; hidden * hidden],
+        proj_out: vec![0.01; 64 * hidden],
+    };
+    let config = DitConfig {
+        hidden_dim: hidden,
+        num_blocks: 2,
+        num_heads: 2,
+        head_dim: 32,
+        in_channels: 64,
+        out_channels: 64,
+        context_dim: 64,
+        axes_dims: [4, 14, 14],
+        theta: 10000.0,
+        time_embed_dim: TIME_EMBED_DIM,
+        time_max_period: TIME_MAX_PERIOD,
+        time_factor: TIME_FACTOR,
+    };
+    let consts = HeadConsts::new(&weights, &config);
+
+    // temb(0) equals the direct per-step computation.
+    let temb_zero_direct = compute_timestep_embedding(
+        0.0,
+        &weights.time_linear_1,
+        &weights.time_linear_2,
+        hidden,
+        TIME_EMBED_DIM,
+        TIME_MAX_PERIOD,
+        TIME_FACTOR,
+    );
+    assert_eq!(consts.temb_zero, temb_zero_direct);
+
+    // The cached-row modulation params equal the full two-row computation —
+    // the cache must not change any number the blocks see.
+    let temb_t = compute_timestep_embedding(
+        0.37,
+        &weights.time_linear_1,
+        &weights.time_linear_2,
+        hidden,
+        TIME_EMBED_DIM,
+        TIME_MAX_PERIOD,
+        TIME_FACTOR,
+    );
+    let via_cache = consts.modulation_params(&temb_t, &weights.modulation, hidden);
+    let direct = compute_modulation_params(&temb_t, &temb_zero_direct, &weights.modulation, hidden);
+    assert_eq!(via_cache, direct);
+
+    // The model wires the cache at construction (same numbers).
+    let model = DitModel::from_weights(weights, Vec::new(), config).expect("model");
+    assert_eq!(model.head_consts.temb_zero, temb_zero_direct);
+    let via_model = model
+        .head_consts
+        .modulation_params(&temb_t, &model.weights.modulation, hidden);
+    assert_eq!(via_model, direct);
 }
 
 // ---------------------------------------------------------------------------

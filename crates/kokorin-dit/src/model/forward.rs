@@ -5,7 +5,7 @@ use crate::block::{layer_norm, linear, rms_norm_zero_centered, DitBlock};
 use crate::conditioning::{DitConditioning, JointLayout};
 use crate::error::DitError;
 use crate::gpu::{cast_slice_bf16, cast_slice_f32, GpuBlockWeights, GpuDiTRunner};
-use crate::modulation::{compute_modulation_params, compute_timestep_embedding};
+use crate::modulation::compute_timestep_embedding;
 use crate::rope::build_rope_tables;
 use crate::streaming::BlockStreamer;
 use crate::weights::DIT_EPS;
@@ -63,16 +63,16 @@ impl DitModel {
         let layout = JointLayout::build(cond, config.in_channels)?;
         runner.step_perf.head_lay_ms += t_lay.elapsed().as_secs_f64() * 1000.0;
 
-        // temb rows: the sampled-timestep row and the t = 0 row (the two
-        // `linear_2(silu(linear_1(sinusoid)))` chains).
+        // temb rows: the sampled-timestep row only — the t = 0 row comes
+        // from the model-level `head_consts` cache (job-invariant, computed
+        // once at construction).
         let t_emb = Instant::now();
         let temb_t = self.timestep_row(timestep);
-        let temb_zero = self.timestep_row(0.0);
         runner.step_perf.head_emb_ms += t_emb.elapsed().as_secs_f64() * 1000.0;
-        // Shared modulation MLP: both temb rows through the `[4·hidden,
-        // hidden]` f32 weight — the dominant host-MAC block of the head.
+        // Shared modulation MLP: the sampled-timestep temb row through the
+        // `[4·hidden, hidden]` f32 weight; the t = 0 row is cached.
         let t_mod = Instant::now();
-        let mod_params = self.modulation_params(&temb_t, &temb_zero);
+        let mod_params = self.modulation_params(&temb_t);
         runner.step_perf.head_mod_ms += t_mod.elapsed().as_secs_f64() * 1000.0;
 
         let t_fp = Instant::now();
@@ -792,11 +792,12 @@ impl DitModel {
     }
 
     /// temb rows [temb(t), temb(0)] → shared modulation parameters, plus the
-    /// sampled-timestep temb row (needed by the final AdaLN scale).
+    /// sampled-timestep temb row (needed by the final AdaLN scale). The
+    /// temb(0) row and its modulation row come from the model-level
+    /// [`HeadConsts`](crate::modulation::HeadConsts) cache.
     fn modulation_for(&self, timestep: f32) -> (Vec<f32>, crate::modulation::ModulationParams) {
         let temb_t = self.timestep_row(timestep);
-        let temb_zero = self.timestep_row(0.0);
-        let params = self.modulation_params(&temb_t, &temb_zero);
+        let params = self.modulation_params(&temb_t);
         (temb_t, params)
     }
 
@@ -817,16 +818,12 @@ impl DitModel {
         )
     }
 
-    /// Shared modulation parameters from the two temb rows:
-    /// `compute_modulation_params` over the `[4·hidden, hidden]` f32 weight.
-    fn modulation_params(
-        &self,
-        temb_t: &[f32],
-        temb_zero: &[f32],
-    ) -> crate::modulation::ModulationParams {
-        compute_modulation_params(
+    /// Shared modulation parameters from the sampled-timestep temb row; the
+    /// `t = 0` row comes from the model-level head-consts cache (job-
+    /// invariant — see [`DitModel::head_consts`]).
+    fn modulation_params(&self, temb_t: &[f32]) -> crate::modulation::ModulationParams {
+        self.head_consts.modulation_params(
             temb_t,
-            temb_zero,
             &self.weights.modulation,
             self.config.hidden_dim,
         )

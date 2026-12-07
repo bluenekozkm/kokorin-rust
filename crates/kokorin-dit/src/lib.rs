@@ -49,7 +49,7 @@ pub use model::{DitConfig, DitModel};
 pub use modulation::{
     apply_gate_residual_rows, apply_modulation_rows, compute_modulation_params,
     compute_modulation_row, compute_timestep_embedding, silu, sinusoidal_timestep_embedding,
-    ModulationParams,
+    HeadConsts, ModRow, ModulationParams,
 };
 pub use rope::{apply_rope_pairs, build_rope_tables, RopeTables};
 pub use streaming::{BlockStreamer, DitBlockTensors};
