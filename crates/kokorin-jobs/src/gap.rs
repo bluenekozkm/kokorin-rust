@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 use kokorin_dit::StepPerf;
 
+use crate::diag::env_flag;
+
 /// Default sampler period in milliseconds.
 const DEFAULT_SAMPLE_MS: u64 = 2;
 /// Default busy% below which a sample counts as idle.
@@ -53,8 +55,7 @@ struct GapConfig {
 impl GapConfig {
     /// Resolves from the environment: `None` unless `KOKORIN_GAP_TRACK` is on.
     pub fn from_env() -> Option<Self> {
-        let on = std::env::var("KOKORIN_GAP_TRACK")
-            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"));
+        let on = env_flag("KOKORIN_GAP_TRACK");
         if !on {
             return None;
         }

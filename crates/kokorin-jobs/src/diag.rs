@@ -4,6 +4,14 @@ use kokorin_backend::ffi::{check_hip_status, kokorin_hip_device_synchronize};
 
 use crate::events::{JobEvent, JobHooks};
 
+/// Truthy parse for the `KOKORIN_*` diagnostic env knobs (`KOKORIN_TIMING`,
+/// `KOKORIN_TAIL_TRACE`, `KOKORIN_GAP_TRACK`, ...): set to `1`, `true`,
+/// `yes` or `on` (case-sensitive). Unset or any other value reads as off —
+/// the knobs are inert unless explicitly enabled.
+pub(crate) fn env_flag(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
 /// One-line VRAM watermark. On a 16 GB card the resident DiT blocks plus the
 /// per-step scratch can exceed physical VRAM, and the driver then backs pages
 /// by host — which shows up as step time, not as an allocation error. Printing

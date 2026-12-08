@@ -23,7 +23,7 @@ use kokorin_pipeline::edit::{calculate_dimensions, EditConfig, EditPipeline};
 use kokorin_vae::{AutoencoderKLQwenImage21Decoder, AutoencoderKLQwenImage21Encoder, VaeWeights};
 
 use crate::denoise::load_embed_entry;
-use crate::diag::sync_device_logged;
+use crate::diag::{env_flag, sync_device_logged};
 use crate::dit_setup::derive_dit_config;
 use crate::embed::{cache_key_for, run_embed_phase, EmbedBoundary};
 use crate::error::JobError;
@@ -658,9 +658,7 @@ pub fn run_edit_job(
     // the perf line — into the forward return path (buffer drops, runner
     // restore) and the job-layer emits, so a blocking tail names its owner
     // instead of hiding in one bucket. Inert when the env knob is off.
-    let tail_trace = std::env::var("KOKORIN_TAIL_TRACE").is_ok_and(|v| {
-        matches!(v.as_str(), "1" | "true" | "yes" | "on")
-    });
+    let tail_trace = env_flag("KOKORIN_TAIL_TRACE");
     if tail_trace {
         hooks.emit(JobEvent::Log(
             "[Denoise] tail tracing enabled (KOKORIN_TAIL_TRACE)".to_string(),
@@ -670,9 +668,7 @@ pub fn run_edit_job(
     // Per-stage GPU timing diagnostic (KOKORIN_TIMING): charges each bucket
     // with a stream sync, so buckets hold GPU time rather than queue time.
     // Mirrors the t2i route's knob; inert when the env knob is off.
-    let stage_timing = std::env::var("KOKORIN_TIMING").is_ok_and(|v| {
-        matches!(v.as_str(), "1" | "true" | "yes" | "on")
-    });
+    let stage_timing = env_flag("KOKORIN_TIMING");
     if stage_timing {
         dit_model.set_stage_timing(true);
         hooks.emit(JobEvent::Log(

@@ -22,7 +22,7 @@ use kokorin_pipeline::t2i::generate_normal_latents;
 use kokorin_store::Store;
 use kokorin_vae::{AutoencoderKLQwenImage21Decoder, GpuVaeDecoder, VaeWeights};
 
-use crate::diag::{emit_vram_watermark, sync_device_logged};
+use crate::diag::{emit_vram_watermark, env_flag, sync_device_logged};
 use crate::dit_setup::derive_dit_config;
 use crate::error::JobError;
 use crate::events::{JobEvent, JobHooks, JobPhase};
@@ -474,8 +474,7 @@ pub(crate) fn run_denoise_job_with(
 
     // Diagnostic stage breakdown: `KOKORIN_TIMING=1` charges each bucket with a
     // stream sync, so the numbers are GPU time rather than queue time.
-    let stage_timing = std::env::var("KOKORIN_TIMING")
-        .is_ok_and(|v| v == "1" || v == "true" || v == "yes" || v == "on");
+    let stage_timing = env_flag("KOKORIN_TIMING");
     if stage_timing {
         dit_model.set_stage_timing(true);
         hooks.emit(JobEvent::Log(
