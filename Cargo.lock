@@ -644,7 +644,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "kokorin-backend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "libc",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "kokorin-config",
@@ -669,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-config"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -678,7 +678,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-dit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "kokorin-backend",
@@ -693,7 +693,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-encoder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "kokorin-backend",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-gguf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "memmap2",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-jobs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fastrand",
  "image",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-mem"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kokorin-backend",
  "kokorin-config",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-pipeline"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "image",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "fastrand",
@@ -798,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "sha2",
@@ -808,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "kokorin-vae"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kokorin-backend",
  "kokorin-gguf",
