@@ -4034,11 +4034,18 @@ impl GpuDiTRunner {
         )?;
         self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
 
-        // 12. SwiGLU activation on GPU: silu(gate) * proj.
-        kokorin_backend::swiglu_bf16(
+        // 12. SwiGLU activation on GPU: silu(gate) * proj. Bounded to the
+        //     band rows — the scratch MLP buffers stay sized for the full
+        //     sequence, so the whole-buffer `swiglu_bf16` would re-process
+        //     stale rows every block (same reasoning as the decode path).
+        swiglu_bf16_offset(
             &scratch.d_gate,
+            0,
             &scratch.d_up,
+            0,
             &mut scratch.d_hidden,
+            0,
+            num_tokens * intermediate_dim,
             self.stream.as_ref(),
         )?;
 
