@@ -2,7 +2,7 @@ use super::config::DitConfig;
 use super::joint::{assemble_joint, assemble_joint_bf16, upload_bf16, upload_raw_bf16};
 use super::DitModel;
 use crate::block::{layer_norm, linear, rms_norm_zero_centered, DitBlock};
-use crate::conditioning::{DitConditioning, JointLayout};
+use crate::conditioning::{shared_prefix_rows, DitConditioning, JointLayout};
 use crate::error::DitError;
 use crate::gpu::{cast_slice_bf16, cast_slice_f32, GpuBlockWeights, GpuDiTRunner};
 use crate::modulation::compute_timestep_embedding;
@@ -87,11 +87,28 @@ impl DitModel {
         );
         let same_job = fingerprint != 0 && runner.job_fingerprint == fingerprint;
         runner.job_fingerprint = fingerprint;
+        // A new job invalidates any previous capture: reset the capture
+        // fingerprint so a step-1 failure before the block loop cannot leave
+        // a stale one behind. The P3 shared-prefix design reads it from the
+        // pos runner to decide whether its cache is shareable — a stale
+        // fingerprint must never make the pos cache look captured.
+        if !same_job {
+            runner.kv_capture_fingerprint = 0;
+        }
         // Prefix KV-cache mode (`runtime.use_kv_cache`): the first step of a
         // job PREFILLS (full sequence + per-block capture); later steps of
         // the same job DECODE over the target rows only.
         let kv_decode =
             runner.kv_cache_enabled && same_job && runner.kv_capture_fingerprint == fingerprint;
+        // P3 shared-prefix design: the uncond runner's step 1 runs a PARTIAL
+        // prefill over the band rows (unique trailing text + target) while
+        // the shared reference-image rows are served as read-only keys from
+        // the pos runner's cache (`kv_shared`, wired by the model at the top
+        // of every uncond forward). Steps 2..N decode as usual.
+        let partial_prefill = runner.kv_cache_enabled
+            && !kv_decode
+            && runner.kv_shared.is_some()
+            && runner.shared_len > 0;
         runner.step_perf.kv_decode_step = kv_decode;
         runner.step_perf.head_fp_ms += t_fp.elapsed().as_secs_f64() * 1000.0;
 
@@ -313,6 +330,19 @@ impl DitModel {
                 };
             runner.step_perf.assemble_ms += t_assemble.elapsed().as_secs_f64() * 1000.0;
 
+            // P3 shared-prefix design: the partial-prefill step uploads only
+            // the band rows `[shared_len, seq_len)` (unique trailing text +
+            // target) as a compacted `d_seq` — the shared rows are served as
+            // read-only keys from the pos runner's cache, never re-uploaded.
+            // The scratch capacity stays full-sequence (the Kᵀ/S staging and
+            // the RoPE tables are full-sequence buffers).
+            let seq_bf16 = if partial_prefill {
+                let shared_elems = runner.shared_len * config.hidden_dim;
+                seq_bf16[shared_elems..].to_vec()
+            } else {
+                seq_bf16
+            };
+
             // Blocks on GPU. The `d_seq` upload wrap starts here so the stage
             // mark below stays inside the upload bucket.
             let t_upload = Instant::now();
@@ -376,10 +406,15 @@ impl DitModel {
                     ))),
                 );
             }
+            // P3 shared-prefix design: the pos runner keeps the whole-prefix
+            // cache (row_offset 0); the uncond runner's own cache holds only
+            // its unique trailing rows, offset past the shared prefix
+            // (`runner.shared_len`, wired by the model after the pos step).
             Some(crate::gpu::KvCacheRequest {
-                prefix_len: layout.prefix_len,
+                prefix_len: layout.prefix_len - runner.shared_len,
                 num_layers: config.num_blocks,
                 storage: self.kv_cache_storage,
+                row_offset: runner.shared_len,
             })
         } else {
             None
@@ -408,6 +443,11 @@ impl DitModel {
 
         let t_blocks = Instant::now();
         let capture_kv = runner.kv_cache_enabled && !kv_decode;
+        // P3 shared-prefix design: the partial-prefill capture holds only the
+        // runner's unique rows (`prefix_len - shared_len`); the shared rows
+        // live in the pos cache. The pos runner (`shared_len = 0`) captures
+        // its whole prefix as before.
+        let capture_rows = layout.prefix_len - runner.shared_len;
         if !self.gpu_blocks.is_empty() {
             let mut result = Ok(());
             for block in &self.gpu_blocks {
@@ -421,6 +461,28 @@ impl DitModel {
                         config.hidden_dim,
                         config.num_heads,
                     )
+                } else if partial_prefill {
+                    runner
+                        .forward_block_gpu_partial_prefill(
+                            block,
+                            &mut d_seq,
+                            &mod_params,
+                            &rope,
+                            &layout,
+                            config.hidden_dim,
+                            config.num_heads,
+                        )
+                        .and_then(|()| {
+                            if capture_kv {
+                                runner.capture_kv_prefix(
+                                    block.block_idx(),
+                                    capture_rows,
+                                    config.hidden_dim,
+                                )
+                            } else {
+                                Ok(())
+                            }
+                        })
                 } else {
                     runner
                         .forward_block_gpu(
@@ -436,7 +498,7 @@ impl DitModel {
                             if capture_kv {
                                 runner.capture_kv_prefix(
                                     block.block_idx(),
-                                    layout.prefix_len,
+                                    capture_rows,
                                     config.hidden_dim,
                                 )
                             } else {
@@ -494,6 +556,28 @@ impl DitModel {
                         config.hidden_dim,
                         config.num_heads,
                     )
+                } else if partial_prefill {
+                    runner
+                        .forward_block_gpu_partial_prefill(
+                            &gpu_block,
+                            &mut d_seq,
+                            &mod_params,
+                            &rope,
+                            &layout,
+                            config.hidden_dim,
+                            config.num_heads,
+                        )
+                        .and_then(|()| {
+                            if capture_kv {
+                                runner.capture_kv_prefix(
+                                    gpu_block.block_idx(),
+                                    capture_rows,
+                                    config.hidden_dim,
+                                )
+                            } else {
+                                Ok(())
+                            }
+                        })
                 } else {
                     runner
                         .forward_block_gpu(
@@ -509,7 +593,7 @@ impl DitModel {
                             if capture_kv {
                                 runner.capture_kv_prefix(
                                     gpu_block.block_idx(),
-                                    layout.prefix_len,
+                                    capture_rows,
                                     config.hidden_dim,
                                 )
                             } else {
@@ -540,9 +624,14 @@ impl DitModel {
         let t_final = Instant::now();
         let target = layout.target_tokens;
         // Decode steps hold exactly the target rows in d_seq (compacted);
-        // prefill steps hold the whole joint sequence.
+        // prefill steps hold the whole joint sequence; the partial-prefill
+        // step holds the compacted band rows `[shared_len, seq_len)`, whose
+        // target portion is the trailing `target` rows (offset
+        // `prefix_len - shared_len` = the unique-row count).
         let start = if kv_decode {
             0
+        } else if partial_prefill {
+            (layout.prefix_len - runner.shared_len) * config.hidden_dim
         } else {
             (layout.seq_len - target) * config.hidden_dim
         };
@@ -672,6 +761,44 @@ impl DitModel {
         runner.kv_cache_enabled = self.use_kv_cache;
         if !self.use_kv_cache {
             runner.kv_capture_fingerprint = 0;
+        }
+        // P3 shared-prefix design wiring. The pos forward runs first in every
+        // denoise step, so:
+        // - pos: drop the uncond runner's shared reference at the top — the
+        //   pos capture needs unique ownership of its cache (`Arc::get_mut`),
+        //   and the uncond runner re-acquires the clone on its own forward;
+        // - uncond: acquire the shared reference from the pos runner's
+        //   captured whole-prefix cache (read-only) and record the shared row
+        //   count, so step 1 routes to the partial-prefill path. Inactive
+        //   (shared_len 0, no reference) or when the pos cache is not captured
+        //   for the current job (pos fell back to CPU) — the uncond runner
+        //   then runs the independent full prefill.
+        if is_uncond {
+            if self.use_kv_cache {
+                let pos_cache = self
+                    .runner
+                    .as_ref()
+                    .filter(|r| r.kv_capture_fingerprint != 0)
+                    .and_then(|r| r.scratch.as_ref())
+                    .and_then(|s| s.kv_cache.as_ref())
+                    .filter(|c| c.row_offset == 0);
+                let shared_len = match pos_cache {
+                    Some(_) => shared_prefix_rows(cond).unwrap_or(0),
+                    None => 0,
+                };
+                if shared_len > 0 {
+                    runner.kv_shared = pos_cache.map(std::sync::Arc::clone);
+                    runner.shared_len = shared_len;
+                } else {
+                    runner.kv_shared = None;
+                    runner.shared_len = 0;
+                }
+            }
+        } else {
+            if let Some(uncond) = &mut self.uncond_runner {
+                uncond.kv_shared = None;
+            }
+            runner.shared_len = 0;
         }
         if runner.timing_enabled != self.stage_timing {
             runner.set_timing_enabled(self.stage_timing);

@@ -36,6 +36,50 @@ pub struct DitConditioning<'a> {
     pub latents: &'a [f32],
 }
 
+/// Number of prefix rows SHARED between the positive and negative (CFG)
+/// conditioning of one denoise job (P3): the text rows before the first
+/// reference image plus every reference-image row plus the separator text
+/// slots between reference images — all prompt-independent by the encoder
+/// template, so the pos and neg forwards compute bit-identical rows here.
+/// The trailing text after the last reference image is the only part that
+/// differs between pos and neg. `None` when the conditioning carries no
+/// reference image (nothing to share).
+pub fn shared_prefix_rows(cond: &DitConditioning<'_>) -> Option<usize> {
+    let block_lengths: Vec<usize> = cond
+        .img_shapes
+        .iter()
+        .map(|&(frame, height, width)| {
+            frame
+                .saturating_mul(height)
+                .saturating_mul(width)
+        })
+        .collect();
+    // The target image is the LAST block; its slots are appended after the
+    // VLM sequence, so the VLM part is the mask minus the target slots.
+    let target_tokens = *block_lengths.last()?;
+    let target_slots = target_tokens / IMG_TOKENS_PER_SLOT;
+    let vlm_len = cond.image_pad_mask.len().checked_sub(target_slots)?;
+    if vlm_len == 0 {
+        return None;
+    }
+    shared_prefix_slot_rows(&cond.image_pad_mask[..vlm_len])
+}
+
+/// Slot-mask level of [`shared_prefix_rows`]: rows up to and including the
+/// last image slot of an encoder VLM slot mask (the mask BEFORE the appended
+/// target slots — the same region the denoise-phase ledger counts prefix
+/// rows over). `None` when the mask carries no image slot.
+pub fn shared_prefix_slot_rows(image_pad_mask: &[bool]) -> Option<usize> {
+    // Last image slot — everything up to and including it is prompt-
+    // independent (template preamble + reference images + separators).
+    let last_image_slot = image_pad_mask.iter().rposition(|&is_img| is_img)?;
+    let mut rows = 0usize;
+    for &is_img in &image_pad_mask[..=last_image_slot] {
+        rows += if is_img { IMG_TOKENS_PER_SLOT } else { 1 };
+    }
+    Some(rows)
+}
+
 /// Derived sequence metadata for one forward pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JointLayout {

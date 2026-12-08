@@ -14,7 +14,10 @@
 //! (never a silent fallback).
 
 use crate::error::DitError;
-use kokorin_backend::{build_attn_tiles, AttnBand, AttnTileRange, ATTN_BQ, ATTN_TILE_BYTES};
+use kokorin_backend::{
+    build_attn_tiles, AttnBand, AttnTileRange, ATTN_BQ, ATTN_MODE_IMAGE, ATTN_MODE_TEXT,
+    ATTN_TILE_BYTES,
+};
 
 /// bf16 bytes of the per-layer prefix K/V cache: one K and one V buffer of
 /// `prefix_rows × hidden_dim` bf16 values per transformer block.
@@ -118,6 +121,64 @@ pub fn decode_plan_bytes(plan: &KvDecodePlan) -> Vec<u8> {
     plan.tiles.iter().flat_map(|t| t.to_le_bytes()).collect()
 }
 
+/// Builds the tile plan for the uncond runner's partial-prefill band (P3):
+/// the rows `[shared_len, seq_len)` of the joint sequence — its unique
+/// trailing text plus the target image. Same rebasing as [`build_decode_plan`]:
+/// compacted query coordinates against the full-sequence keys, with the
+/// text/image mode split preserved inside each band. `prefix_len` of the
+/// returned plan is `shared_len` (the first GLOBAL row the band runs over).
+pub fn build_partial_prefill_plan(
+    shared_len: usize,
+    seq_len: usize,
+    image_ids: &[i32],
+    band_rows: usize,
+) -> Result<KvDecodePlan, DitError> {
+    if shared_len >= seq_len {
+        return Err(DitError::InvalidShape(format!(
+            "partial-prefill band: shared_len {shared_len} must be < seq_len {seq_len}"
+        )));
+    }
+    // The band runs over the unique tail + target only: the shared prefix
+    // rows are keys supplied by the pos runner's cache, never queries here.
+    let ids = &image_ids[shared_len..];
+    let mut plan = build_attn_tiles(ids, band_rows, ATTN_BQ);
+    // Lift the TILE records into GLOBAL joint-sequence coordinates: the
+    // softmax kernel looks a query row up by its GLOBAL position
+    // (`row_abs = q_start_arg + r`), so the tile table must live in global
+    // coordinates for the text-tile causal predicate to see the true bounds
+    // the uncached full-sequence run would. The BAND records keep their
+    // COMPACTED start_row — the partial-prefill block loop indexes the
+    // compacted Q/K/V rows with it and derives the global softmax offset
+    // (`shared_len + band.start_row`) itself. Key bounds (u_hi) become
+    // global so the mask predicates match the full-sequence run.
+    for tile in plan.tiles.iter_mut() {
+        tile.q_start += shared_len as i32;
+        tile.u_hi += shared_len as i32;
+    }
+    for band in plan.bands.iter_mut() {
+        band.width = plan.tiles[band.tile_offset..band.tile_offset + band.tile_count]
+            .iter()
+            .map(|t| {
+                if t.mode == ATTN_MODE_TEXT {
+                    // Dense [0, q_start) + causal triangle inside the tile.
+                    (t.q_start + t.q_rows) as u32
+                } else if t.mode == ATTN_MODE_IMAGE {
+                    t.u_hi as u32
+                } else {
+                    seq_len as u32
+                }
+            })
+            .max()
+            .unwrap_or(0);
+    }
+    Ok(KvDecodePlan {
+        tiles: plan.tiles,
+        bands: plan.bands,
+        prefix_len: shared_len,
+        seq_len,
+    })
+}
+
 /// Element length of a serialized decode tile table (device upload sizing).
 pub fn decode_plan_tile_count(plan: &KvDecodePlan) -> usize {
     plan.tiles.len() * ATTN_TILE_BYTES
@@ -126,7 +187,7 @@ pub fn decode_plan_tile_count(plan: &KvDecodePlan) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kokorin_backend::ATTN_MODE_IMAGE;
+    use kokorin_backend::{ATTN_MODE_IMAGE, ATTN_MODE_TEXT};
 
     #[test]
     fn decode_plan_rebases_target_tiles_and_lifts_the_key_bound() {
@@ -231,6 +292,53 @@ mod tests {
             err.to_string().contains("must equal the sequence length"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn partial_prefill_plan_lifts_tiles_global_and_keeps_bands_compacted() {
+        // Shared-prefix geometry (P3): shared rows [0, 5) = preamble text +
+        // ref image block (id 0); band rows [5, 10) = unique trailing text +
+        // target image block (id 1). T = 10.
+        let mut ids = vec![-1i32; 10];
+        ids[1..5].fill(0); // ref image block
+        ids[6..10].fill(1); // target block
+        let plan = build_partial_prefill_plan(5, 10, &ids, 127).expect("pp plan");
+        // The band splits at the text/image boundary: one TEXT tile for the
+        // unique trailing text row, one IMAGE tile for the target rows.
+        assert_eq!(plan.tiles.len(), 2);
+        // Tiles live in GLOBAL joint coordinates — the softmax causal
+        // predicate looks a query row up by its global position.
+        let text_tile = &plan.tiles[0];
+        assert_eq!(text_tile.mode, ATTN_MODE_TEXT);
+        assert_eq!(text_tile.q_start, 5, "text tile lifted to its global row");
+        assert_eq!(text_tile.q_rows, 1);
+        let img_tile = &plan.tiles[1];
+        assert_eq!(img_tile.mode, ATTN_MODE_IMAGE);
+        assert_eq!(img_tile.q_start, 6);
+        assert_eq!(img_tile.q_rows, 4);
+        assert_eq!(img_tile.u_hi, 10, "the image key bound is the global block end");
+        // Bands keep COMPACTED start rows (the QK/PV GEMMs index the
+        // compacted Q/out rows with them); the width is the global key
+        // bound the band's widest tile needs.
+        assert_eq!(plan.bands.len(), 1);
+        let band = &plan.bands[0];
+        assert_eq!(band.start_row, 0, "compacted band coordinates");
+        assert_eq!(band.rows, 5);
+        assert_eq!(band.width, 10, "the target rows see the full sequence");
+        assert_eq!(band.tile_offset, 0);
+        assert_eq!(band.tile_count, 2);
+        // The plan's prefix_len is the shared row count — the first GLOBAL
+        // row the band runs over.
+        assert_eq!(plan.prefix_len, 5);
+        assert_eq!(plan.seq_len, 10);
+    }
+
+    #[test]
+    fn partial_prefill_plan_rejects_a_full_band() {
+        // shared_len >= seq_len leaves no band rows: reject loud.
+        let err = build_partial_prefill_plan(10, 10, &[-1i32; 10], 127)
+            .expect_err("empty band rejected");
+        assert!(err.to_string().contains("must be < seq_len"), "{err}");
     }
 
     #[test]

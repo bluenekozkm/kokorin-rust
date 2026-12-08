@@ -375,15 +375,27 @@ pub fn run_edit_job(
         // `pos_embeds.image_pad_mask` is the encoder's VLM slot mask —
         // pre-target (the joint mask below appends the target slots), so
         // this counts the true prefix rows. CFG adds the negative embed's
-        // own prefix (the same reference slots) to the ledger.
+        // own prefix to the ledger — P3 shared-prefix design: the neg cache
+        // only holds its UNIQUE rows (the trailing text after the last
+        // reference image); the shared rows are served from the pos cache,
+        // so they are counted once, not twice.
         let prefix_rows = crate::phase::kv_prefix_rows(&pos_embeds.image_pad_mask);
         let mut total_cache_gib = crate::phase::kv_cache_gib(config, prefix_rows)?;
         let mut neg_prefix_info = String::new();
         if let Some(ref neg) = neg_embeds {
             let neg_prefix_rows = crate::phase::kv_prefix_rows(&neg.image_pad_mask);
-            let neg_cache_gib = crate::phase::kv_cache_gib(config, neg_prefix_rows)?;
+            // P3: rows shared with the pos conditioning (up to and including
+            // the last reference image) live in the pos cache — the neg cache
+            // declares only the unique trailing text. No reference image (or
+            // a degenerate mask) keeps the independent whole-prefix capture.
+            let neg_unique_rows =
+                match crate::phase::shared_prefix_slot_rows(&neg.image_pad_mask) {
+                    Some(shared) if shared < neg_prefix_rows => neg_prefix_rows - shared,
+                    _ => neg_prefix_rows,
+                };
+            let neg_cache_gib = crate::phase::kv_cache_gib(config, neg_unique_rows)?;
             total_cache_gib += neg_cache_gib;
-            neg_prefix_info = format!(" + neg {neg_prefix_rows}");
+            neg_prefix_info = format!(" + neg {neg_unique_rows} unique");
         }
         match config.runtime.kv_cache_storage {
             kokorin_config::KvCacheStorage::Device => {

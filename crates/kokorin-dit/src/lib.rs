@@ -31,15 +31,18 @@ pub use block::{
     apply_rope_heads, gelu_tanh, layer_norm, linear, rms_norm_rows, rms_norm_zero_centered,
     swiglu_mlp, DitBlock,
 };
-pub use conditioning::{DitConditioning, JointLayout, IMG_TOKENS_PER_SLOT};
+pub use conditioning::{
+    DitConditioning, JointLayout, shared_prefix_rows, shared_prefix_slot_rows,
+    IMG_TOKENS_PER_SLOT,
+};
 pub use error::DitError;
 pub use gpu::{
     bake_lora_into_gpu_blocks, cast_slice_bf16, cast_slice_f32, transpose_and_cast_bf16,
     GpuBlockLoadStats, GpuBlockTensors, GpuBlockWeights, GpuDiTRunner, GpuLoraLayer, StepPerf,
 };
 pub use kv_cache::{
-    build_decode_plan, decode_plan_bytes, decode_plan_tile_count, kv_cache_bytes,
-    kv_cache_host_gate_error, kv_cache_vram_error, KvDecodePlan,
+    build_decode_plan, build_partial_prefill_plan, decode_plan_bytes, decode_plan_tile_count,
+    kv_cache_bytes, kv_cache_host_gate_error, kv_cache_vram_error, KvDecodePlan,
 };
 pub use lora::{
     apply_lora, BlockLora, DitLoraModel, LoraLayer, LoraTarget, StreamMergeCache,

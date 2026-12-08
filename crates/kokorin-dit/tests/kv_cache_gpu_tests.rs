@@ -80,6 +80,107 @@ fn cond<'a>(f: &'a Fixture, latents: &'a [f32]) -> DitConditioning<'a> {
     }
 }
 
+/// Shared-prefix fixture geometry (P3): VLM slots [preamble text, ref
+/// image, trailing text(s)] + one target slot. The pos/neg text rows agree
+/// on the preamble and vision-placeholder slots (prompt-independent
+/// template text); only the trailing text differs, and the trailing lengths
+/// are asymmetric (pos 2 slots, neg 1) to exercise the cross-sequence-
+/// length sharing. Geometry:
+///   shared_len = 1 preamble + 4 ref rows = 5
+///   pos: prefix 7 rows, seq 11   neg: prefix 6 rows, seq 10, unique 1 row
+fn shared_prefix_fixture() -> (
+    Vec<f32>,
+    Vec<f32>,
+    Vec<bool>,
+    Vec<bool>,
+    Vec<(usize, usize, usize)>,
+    Vec<f32>,
+) {
+    let txt_preamble: Vec<f32> = (0..128).map(|i| 0.3 + (i % 5) as f32 * 0.04).collect();
+    let txt_vision: Vec<f32> = (0..128).map(|i| 0.5 + (i % 3) as f32 * 0.05).collect();
+    let pos_prompt: Vec<f32> = (0..2 * 128).map(|i| 0.2 + (i % 7) as f32 * 0.05).collect();
+    let neg_prompt: Vec<f32> = (0..128).map(|i| 0.75 - (i % 5) as f32 * 0.06).collect();
+    let pos_txt = [txt_preamble.clone(), txt_vision.clone(), pos_prompt].concat();
+    let neg_txt = [txt_preamble, txt_vision, neg_prompt].concat();
+    let pos_mask = vec![false, true, false, false, true]; // VLM [text, ref, trailing, trailing] + target
+    let neg_mask = vec![false, true, false, true]; // VLM [text, ref, trailing] + target
+    let shapes = vec![(1usize, 2usize, 2usize), (1usize, 2usize, 2usize)];
+    let latents: Vec<f32> = (0..8 * 64)
+        .map(|i| ((i % 11) as f32 - 5.0) * 0.05)
+        .collect();
+    (pos_txt, neg_txt, pos_mask, neg_mask, shapes, latents)
+}
+
+/// Runs `steps` CFG denoise steps on ONE model (pos + uncond runners),
+/// feeding the positive velocity back into the latents so steps differ.
+/// Returns every step's (pos, neg) velocity pair. With `kv_cache` on, the
+/// uncond runner must actually engage the shared-prefix design (non-vacuous
+/// parity): shared rows > 0 from step 1 on, decode gate only after step 1.
+#[allow(clippy::too_many_arguments)]
+fn run_cfg_steps(
+    model: &mut DitModel,
+    streamer: &kokorin_dit::BlockStreamer<'_>,
+    pos_txt: &[f32],
+    neg_txt: &[f32],
+    pos_mask: &[bool],
+    neg_mask: &[bool],
+    shapes: &[(usize, usize, usize)],
+    latents: &mut [f32],
+    steps: usize,
+    kv_cache: bool,
+) -> Vec<(Vec<f32>, Vec<f32>)> {
+    let timesteps = [0.6f32, 0.45, 0.3, 0.15, 0.05];
+    let mut out = Vec::new();
+    for step in 0..steps {
+        let t = timesteps[step % timesteps.len()];
+        let c_pos = DitConditioning {
+            txt_embeddings: pos_txt,
+            txt_attention_mask: None,
+            image_pad_mask: pos_mask,
+            img_shapes: shapes,
+            latents,
+        };
+        let c_neg = DitConditioning {
+            txt_embeddings: neg_txt,
+            txt_attention_mask: None,
+            image_pad_mask: neg_mask,
+            img_shapes: shapes,
+            latents,
+        };
+        let v_pos = model
+            .forward_gpu(streamer, &c_pos, t)
+            .expect("pos gpu forward step");
+        let v_neg = model
+            .forward_gpu_uncond(streamer, &c_neg, t)
+            .expect("neg gpu forward step");
+        if kv_cache {
+            // Non-vacuity: the shared-prefix design must engage on the
+            // uncond runner — without it the parity check would pass for
+            // the wrong reason (both runs merely independent prefills).
+            let uncond = model.uncond_runner.as_ref().expect("uncond runner");
+            assert!(
+                uncond.kv_shared.is_some() && uncond.shared_len > 0,
+                "step {step}: the shared-prefix design must engage on the uncond runner"
+            );
+            assert_eq!(
+                uncond.step_perf.kv_decode_step,
+                step > 0,
+                "step {step}: uncond decode gate must fire only after the partial prefill"
+            );
+        }
+        // Euler-ish update over the TARGET latents only, as in `run_steps`.
+        let channels = 64usize;
+        let target_elems = 4 * channels; // one (1,2,2) target block
+        let split_at = latents.len() - target_elems;
+        let (_, target_l) = latents.split_at_mut(split_at);
+        for (l, &v) in target_l.iter_mut().zip(v_pos.iter()) {
+            *l -= 0.01 * v;
+        }
+        out.push((v_pos, v_neg));
+    }
+    out
+}
+
 /// Runs `steps` denoise steps on ONE runner (the KV cache must persist
 /// across steps), feeding each step's velocity back into the latents so
 /// steps differ. Returns every step's velocity output.
@@ -140,6 +241,25 @@ fn assert_bitexact(a: &[Vec<f32>], b: &[Vec<f32>], label: &str) {
                  {i}: {u} vs {v} (step 0 is identical by construction; steps 1+ exercise \
                  the decode path)"
             );
+        }
+    }
+}
+
+/// Bit-exactness for the CFG velocity pairs `(pos, neg)` returned by
+/// [`run_cfg_steps`].
+fn assert_bitexact_cfg(a: &[(Vec<f32>, Vec<f32>)], b: &[(Vec<f32>, Vec<f32>)], label: &str) {
+    assert_eq!(a.len(), b.len());
+    for (step, ((ap, an), (bp, bn))) in a.iter().zip(b.iter()).enumerate() {
+        for (name, (x, y)) in [("pos", (ap, bp)), ("neg", (an, bn))].into_iter() {
+            assert_eq!(x.len(), y.len());
+            for (i, (&u, &v)) in x.iter().zip(y.iter()).enumerate() {
+                assert_eq!(
+                    u.to_bits(),
+                    v.to_bits(),
+                    "{label} step {step} ({name}): shared-prefix output diverges from the \
+                     uncached path at {i}: {u} vs {v}"
+                );
+            }
         }
     }
 }
@@ -361,13 +481,14 @@ fn bench_kv_cache_h2d_copy_dispatch() {
     );
 }
 
-/// CFG double capture: the job's positive forward runs on the model's
-/// primary runner and the uncond (negative) forward on `uncond_runner`.
-/// Each runner must capture its OWN prefix KV once (step 0,
-/// `kv_decode_step == false`) and decode afterwards (`kv_decode_step ==
-/// true`) — verified as runner state (`kv_capture_fingerprint`,
-/// `step_perf.kv_decode_step`), not log lines. Two logical forwards per
-/// step (host launches stay O(logical ops)); the fixture
+/// CFG double capture with the P3 shared-prefix design: the job's positive
+/// forward runs on the model's primary runner and the uncond (negative)
+/// forward on `uncond_runner`. The pos runner captures its WHOLE prefix;
+/// the uncond runner's step 1 runs a PARTIAL prefill — shared reference
+/// rows served read-only from the pos cache — and captures only its
+/// UNIQUE trailing rows. Verified as runner state (`kv_capture_fingerprint`,
+/// `step_perf.kv_decode_step`, cache geometry), not log lines. Two logical
+/// forwards per step (host launches stay O(logical ops)); the fixture
 /// geometry keeps every dispatch bounded and the runner's yield cadence
 /// runs inside each forward.
 #[test]
@@ -376,32 +497,45 @@ fn test_gpu_cfg_uncond_runner_captures_independently() {
     let tmp = write_temp_gguf(&create_dummy_dit_gguf(2, 128, 1, 256, 64));
     let file = GgufFile::open(tmp.path()).expect("open GGUF");
     let streamer = kokorin_dit::BlockStreamer::new(&file).expect("streamer");
-    let f = fixture();
 
-    // Same joint geometry (mask / shapes / latents), different text rows —
-    // the step fingerprints differ, so each runner captures its own prefix.
-    let neg_txt: Vec<f32> = (0..4 * 128).map(|i| 0.75 - (i % 5) as f32 * 0.06).collect();
-    let cond_neg = DitConditioning {
-        txt_embeddings: &neg_txt,
-        txt_attention_mask: None,
-        image_pad_mask: &f.mask,
-        img_shapes: &f.shapes,
-        latents: &f.latents,
-    };
+    // Shared-prefix geometry (P3): VLM slots [preamble text, ref image,
+    // trailing text(s)] + one target slot. The pos/neg text rows agree on
+    // the preamble and vision-placeholder slots (prompt-independent
+    // template text); only the trailing text differs. Asymmetric trailing
+    // lengths (pos 2 slots, neg 1) exercise the cross-sequence-length
+    // sharing: the pos cache is captured over an 11-row sequence while the
+    // neg band runs over a 10-row one.
+    //   shared_len = 1 preamble + 4 ref rows = 5
+    //   pos prefix = 1 + 4 + 2 = 7 rows (seq 11)
+    //   neg prefix = 1 + 4 + 1 = 6 rows (seq 10), neg unique = 1 row
+    let (pos_txt, neg_txt, pos_mask, neg_mask, shapes, latents) = shared_prefix_fixture();
 
     let mut model = DitModel::from_streamer(&streamer, mat_config()).expect("model");
     model.set_use_kv_cache(true);
-    let mut latents = f.latents.clone();
+    let mut cur_latents = latents.clone();
     let timesteps = [0.6f32, 0.45, 0.3];
     let target_elems = 4 * 64; // one (1,2,2) target block, 64 channels
 
     for (step, &t) in timesteps.iter().enumerate() {
-        let c = cond(&f, &latents);
+        let c_pos = DitConditioning {
+            txt_embeddings: &pos_txt,
+            txt_attention_mask: None,
+            image_pad_mask: &pos_mask,
+            img_shapes: &shapes,
+            latents: &cur_latents,
+        };
+        let c_neg = DitConditioning {
+            txt_embeddings: &neg_txt,
+            txt_attention_mask: None,
+            image_pad_mask: &neg_mask,
+            img_shapes: &shapes,
+            latents: &cur_latents,
+        };
         let v_pos = model
-            .forward_gpu(&streamer, &c, t)
+            .forward_gpu(&streamer, &c_pos, t)
             .expect("cond gpu forward step");
         let v_neg = model
-            .forward_gpu_uncond(&streamer, &cond_neg, t)
+            .forward_gpu_uncond(&streamer, &c_neg, t)
             .expect("uncond gpu forward step");
 
         assert_eq!(v_pos.len(), target_elems, "cond velocity is target-only");
@@ -425,7 +559,7 @@ fn test_gpu_cfg_uncond_runner_captures_independently() {
         );
         assert_ne!(
             uncond.kv_capture_fingerprint, 0,
-            "step {step}: uncond runner must hold its own prefix capture"
+            "step {step}: uncond runner must hold its own capture"
         );
         assert_eq!(
             runner.step_perf.kv_decode_step,
@@ -438,14 +572,97 @@ fn test_gpu_cfg_uncond_runner_captures_independently() {
             "step {step}: uncond decode gate must fire only after the prefill"
         );
 
+        // P3 shared-prefix state: the uncond runner shares the pos cache
+        // from step 1 on; its own cache holds only the unique trailing
+        // rows (the VRAM saving), offset past the shared prefix.
+        assert!(
+            uncond.kv_shared.is_some(),
+            "step {step}: uncond runner must share the pos cache"
+        );
+        assert_eq!(uncond.shared_len, 5, "step {step}: shared row count");
+        let neg_cache = uncond
+            .scratch
+            .as_ref()
+            .and_then(|s| s.kv_cache.as_deref())
+            .expect("uncond cache");
+        assert_eq!(neg_cache.row_offset, 5, "step {step}: neg cache offset");
+        assert_eq!(neg_cache.prefix_len, 1, "step {step}: neg cache holds unique rows only");
+        let pos_cache = runner
+            .scratch
+            .as_ref()
+            .and_then(|s| s.kv_cache.as_deref())
+            .expect("cond cache");
+        assert_eq!(pos_cache.row_offset, 0, "step {step}: pos cache offset");
+        assert_eq!(pos_cache.prefix_len, 7, "step {step}: pos cache holds the whole prefix");
+
         // Euler-ish update over the TARGET latents only, as in `run_steps`.
-        let split_at = latents.len() - target_elems;
-        let (_, target_l) = latents.split_at_mut(split_at);
+        let split_at = cur_latents.len() - target_elems;
+        let (_, target_l) = cur_latents.split_at_mut(split_at);
         for (l, &v) in target_l.iter_mut().zip(v_pos.iter()) {
             *l -= 0.01 * v;
         }
     }
     model.drop_device().ok();
+}
+
+/// P3 shared-prefix design: the uncond runner's step-1 PARTIAL prefill must
+/// be bit-identical to the independent full prefill — the same empirical,
+/// test-enforced property the decode parity tests enforce, now across the
+/// pos/neg KV sharing (including the cross-sequence-length sharing: the pos
+/// cache is captured over the pos sequence, the neg band runs over the neg
+/// sequence). Run A: cache off — every forward is a full prefill. Run B:
+/// cache on — pos step 1 prefills + captures, uncond step 1 runs the
+/// partial prefill over its band rows (shared reference keys from the pos
+/// cache), steps 2+ decode on both runners.
+#[test]
+#[ignore = "requires physical AMD GPU with ROCm / HIP runtime"]
+fn test_gpu_shared_prefix_partial_prefill_bitexact() {
+    let tmp = write_temp_gguf(&create_dummy_dit_gguf(2, 128, 1, 256, 64));
+    let file = GgufFile::open(tmp.path()).expect("open GGUF");
+    let streamer = kokorin_dit::BlockStreamer::new(&file).expect("streamer");
+    let (pos_txt, neg_txt, pos_mask, neg_mask, shapes, latents) = shared_prefix_fixture();
+
+    // A: uncached — every step runs the full sequence on both runners.
+    let mut latents_a = latents.clone();
+    let mut model_a = DitModel::from_streamer(&streamer, mat_config()).expect("model a");
+    let out_a = run_cfg_steps(&mut model_a, &streamer, &pos_txt, &neg_txt, &pos_mask, &neg_mask, &shapes, &mut latents_a, 3, false);
+    drop(model_a);
+
+    // B: KV cache on — the uncond step 1 runs the shared-prefix partial
+    // prefill; steps 2+ decode on both runners.
+    let mut latents_b = latents.clone();
+    let mut model_b = DitModel::from_streamer(&streamer, mat_config()).expect("model b");
+    model_b.set_use_kv_cache(true);
+    let out_b = run_cfg_steps(&mut model_b, &streamer, &pos_txt, &neg_txt, &pos_mask, &neg_mask, &shapes, &mut latents_b, 3, true);
+
+    assert_bitexact_cfg(&out_a, &out_b, "shared-prefix partial prefill");
+}
+
+/// Same parity with the cache on `host_pinned` storage: the shared rows
+/// stream back from the pos cache over PCIe and the unique rows from the
+/// neg cache — same bytes, same kernels.
+#[test]
+#[ignore = "requires physical AMD GPU with ROCm / HIP runtime"]
+fn test_gpu_shared_prefix_host_storage_bitexact() {
+    use kokorin_config::KvCacheStorage;
+
+    let tmp = write_temp_gguf(&create_dummy_dit_gguf(2, 128, 1, 256, 64));
+    let file = GgufFile::open(tmp.path()).expect("open GGUF");
+    let streamer = kokorin_dit::BlockStreamer::new(&file).expect("streamer");
+    let (pos_txt, neg_txt, pos_mask, neg_mask, shapes, latents) = shared_prefix_fixture();
+
+    let mut latents_a = latents.clone();
+    let mut model_a = DitModel::from_streamer(&streamer, mat_config()).expect("model a");
+    let out_a = run_cfg_steps(&mut model_a, &streamer, &pos_txt, &neg_txt, &pos_mask, &neg_mask, &shapes, &mut latents_a, 3, false);
+    drop(model_a);
+
+    let mut latents_b = latents.clone();
+    let mut model_b = DitModel::from_streamer(&streamer, mat_config()).expect("model b");
+    model_b.set_use_kv_cache(true);
+    model_b.set_kv_cache_storage(KvCacheStorage::HostPinned);
+    let out_b = run_cfg_steps(&mut model_b, &streamer, &pos_txt, &neg_txt, &pos_mask, &neg_mask, &shapes, &mut latents_b, 3, true);
+
+    assert_bitexact_cfg(&out_a, &out_b, "shared-prefix host-pinned storage");
 }
 
 // ---------------------------------------------------------------------------

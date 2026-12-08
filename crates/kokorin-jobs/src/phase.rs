@@ -188,6 +188,16 @@ pub(crate) fn kv_prefix_rows(image_pad_mask: &[bool]) -> usize {
         .sum()
 }
 
+/// P3 shared-prefix rows for the KV-cache ledger: rows up to and including
+/// the last image slot of the encoder's VLM slot mask (the same mask
+/// [`kv_prefix_rows`] counts over). The neg cache declares only the rows
+/// past this bound (its unique trailing text); the shared rows live in the
+/// pos cache. `None` when the mask carries no image slot — the shared-prefix
+/// design is inactive and the neg cache keeps the whole prefix.
+pub(crate) fn shared_prefix_slot_rows(image_pad_mask: &[bool]) -> Option<usize> {
+    kokorin_dit::shared_prefix_slot_rows(image_pad_mask)
+}
+
 /// VAE weight footprint: the GPU copies are fp32 (`from_host_slice` of the
 /// CPU structs), i.e. 2 bytes/elem in the bf16 safetensors become 4 — 2 ×
 /// the file size — plus the small encode-band scratch margin. One shared VAE

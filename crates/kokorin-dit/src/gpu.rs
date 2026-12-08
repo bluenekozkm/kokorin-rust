@@ -34,7 +34,8 @@ use kokorin_gguf::{GgmlDType, GgufTensor};
 use std::time::Instant;
 
 use crate::kv_cache::{
-    build_decode_plan, decode_plan_bytes, kv_cache_bytes, kv_cache_vram_error, KvDecodePlan,
+    build_decode_plan, build_partial_prefill_plan, decode_plan_bytes, kv_cache_bytes,
+    kv_cache_vram_error, KvDecodePlan,
 };
 
 use crate::model::DitConfig;
@@ -1081,18 +1082,46 @@ pub fn dequant_workspace_size(hidden_dim: usize, intermediate_dim: usize) -> usi
 }
 
 /// Builds the decode tile plan for the requested cache, or `None` when the
-/// cache is disabled. Layout-derived, like the prefill tile table.
+/// cache is disabled. Layout-derived, like the prefill tile table. The decode
+/// queries are the rows after the cache's GLOBAL first row: for the uncond
+/// runner's unique-tail cache the effective prefix is
+/// `row_offset + prefix_len` (shared rows live in the pos cache, not here),
+/// so the target block still starts at the true joint-sequence boundary.
 fn decode_plan_for(
     kv_cache: Option<KvCacheRequest>,
     layout: &JointLayout,
 ) -> Result<Option<KvDecodePlan>, DitError> {
     match kv_cache {
         None => Ok(None),
-        Some(req) => Ok(Some(build_decode_plan(
-            req.prefix_len,
-            layout.seq_len - req.prefix_len,
-            GEMM_BAND_ROWS as usize,
+        Some(req) => {
+            let prefix = req.row_offset + req.prefix_len;
+            Ok(Some(build_decode_plan(
+                prefix,
+                layout.seq_len - prefix,
+                GEMM_BAND_ROWS as usize,
+                layout.seq_len,
+            )?))
+        }
+    }
+}
+
+/// Builds the partial-prefill tile plan for the shared-prefix design (P3),
+/// or `None` when the design is inactive (no shared rows). The plan covers
+/// the uncond runner's band rows `[row_offset, seq_len)` — its unique
+/// trailing text plus the target rows — with the tiles lifted to GLOBAL
+/// joint coordinates (see [`build_partial_prefill_plan`]).
+fn partial_prefill_plan_for(
+    kv_cache: Option<KvCacheRequest>,
+    layout: &JointLayout,
+) -> Result<Option<KvDecodePlan>, DitError> {
+    match kv_cache {
+        None => Ok(None),
+        Some(req) if req.row_offset == 0 => Ok(None),
+        Some(req) => Ok(Some(build_partial_prefill_plan(
+            req.row_offset,
             layout.seq_len,
+            &layout.image_ids,
+            GEMM_BAND_ROWS as usize,
         )?)),
     }
 }
@@ -1100,6 +1129,41 @@ fn decode_plan_for(
 /// Free-VRAM gate margin for the KV-cache reservation: the same 0.5 GiB the
 /// `kokorin-mem` load preflight carries (`PREFLIGHT_MARGIN_GIB`).
 const KV_CACHE_GATE_MARGIN_BYTES: usize = 512 * 1024 * 1024;
+
+/// Refills `[dst_offset, dst_offset + count)` of the full-sequence staging
+/// K/V heads from one cache layer pair. P3 shared-prefix design: the uncond
+/// runner stages its shared rows from the pos cache and its unique rows from
+/// its own cache; the pos runner stages its whole prefix single-source.
+/// Device backings copy D2D; host_pinned backings stream the rows back over
+/// PCIe (async H2D on the same stream, so stream order keeps every read
+/// behind the copy; the pinned rows were written once at capture and are
+/// never mutated again).
+fn refill_staging_from_kv_layer(
+    d_kn: &mut GpuBuffer<bf16>,
+    d_v: &mut GpuBuffer<bf16>,
+    stream: Option<&HipStream>,
+    step_perf: &mut StepPerf,
+    layer: &KvLayerPair,
+    dst_offset: usize,
+    count: usize,
+) -> Result<(), DitError> {
+    let t_kv = Instant::now();
+    match layer {
+        KvLayerPair::Device { k: k_cache, v: v_cache } => {
+            d_kn.copy_range_from_device_async(k_cache, 0, dst_offset, count, stream)?;
+            d_v.copy_range_from_device_async(v_cache, 0, dst_offset, count, stream)?;
+        }
+        KvLayerPair::Host { k: k_host, v: v_host } => {
+            let k_slice = &k_host[..count];
+            let v_slice = &v_host[..count];
+            d_kn.copy_range_from_host_async(k_slice, dst_offset, count, stream)?;
+            d_v.copy_range_from_host_async(v_slice, dst_offset, count, stream)?;
+        }
+    }
+    step_perf.kv_copies += 2;
+    step_perf.kv_ms += t_kv.elapsed().as_secs_f64() * 1000.0;
+    Ok(())
+}
 
 /// Reserves (or drops) the per-layer prefix KV cache in the scratch.
 ///
@@ -1121,10 +1185,11 @@ fn ensure_kv_cache(
         scratch.kv_cache = None;
         return Ok(());
     };
-    let already = scratch.kv_cache.as_ref().is_some_and(|c| {
+    let already = scratch.kv_cache.as_deref().is_some_and(|c| {
         c.prefix_len == req.prefix_len
             && c.layers.len() == req.num_layers
             && c.storage == req.storage
+            && c.row_offset == req.row_offset
     });
     if already {
         return Ok(());
@@ -1190,12 +1255,13 @@ fn ensure_kv_cache(
         )));
     }
     let d_v_compact = GpuBuffer::<bf16>::alloc(seq_len * hidden_dim)?;
-    scratch.kv_cache = Some(GpuKvCache {
+    scratch.kv_cache = Some(std::sync::Arc::new(GpuKvCache {
         storage: req.storage,
         layers,
         prefix_len: req.prefix_len,
+        row_offset: req.row_offset,
         d_v_compact,
-    });
+    }));
     Ok(())
 }
 
@@ -1611,6 +1677,9 @@ pub struct KvCacheRequest {
     pub num_layers: usize,
     /// Where the captured rows live (`runtime.kv_cache_storage`).
     pub storage: KvCacheStorage,
+    /// First GLOBAL joint row the cache covers (P3: the uncond runner's
+    /// unique tail starts after the shared prefix; 0 = the whole prefix).
+    pub row_offset: usize,
 }
 
 /// One block's cached prefix `(K, V)` rows, resident in VRAM or pinned host
@@ -1659,6 +1728,10 @@ pub struct GpuKvCache {
     pub layers: Vec<KvLayerPair>,
     /// Prefix rows the buffers were sized for.
     pub prefix_len: usize,
+    /// First GLOBAL joint row the buffers cover (P3 shared-prefix design):
+    /// 0 for a whole-prefix cache, `shared_len` for the uncond runner's
+    /// unique tail. The buffers hold `[row_offset, row_offset + prefix_len)`.
+    pub row_offset: usize,
     /// Compacted V staging: the decode V GEMM writes the target rows here
     /// and a range copy scatters them into the tail of the full-sequence V
     /// buffer — never a same-buffer overlapping copy (the prefix can be
@@ -1744,8 +1817,11 @@ pub struct GpuDiTScratch {
     pub attn_fingerprint: u64,
     /// Prefix KV cache (`runtime.use_kv_cache = true` only): per-layer K/V
     /// rows captured at the prefill step, plus the compacted V staging.
-    /// `None` when the cache is disabled or not yet reserved.
-    pub kv_cache: Option<GpuKvCache>,
+    /// `None` when the cache is disabled or not yet reserved. Held behind an
+    /// `Arc` so the uncond runner reads the pos runner's shared-prefix rows
+    /// without double-storing them (P3); capture writes go through
+    /// `Arc::get_mut`, which succeeds exactly when ownership is unique.
+    pub kv_cache: Option<std::sync::Arc<GpuKvCache>>,
     /// Rebased decode tile table bytes (device) — the target-row tiles with
     /// compacted `q_start` and the GLOBAL key bound (see
     /// `crate::kv_cache::build_decode_plan`). Rebuilt with the decode plan.
@@ -1756,6 +1832,19 @@ pub struct GpuDiTScratch {
     /// Fingerprint + prefix the decode plan was built for.
     pub decode_fingerprint: u64,
     pub decode_prefix: usize,
+    /// Partial-prefill tile table bytes (device) — P3 shared-prefix design:
+    /// the tiles over the uncond runner's band rows `[shared_len, seq_len)`,
+    /// with `q_start`/`u_hi` lifted into GLOBAL joint coordinates (the
+    /// softmax causal predicate looks rows up globally) while the bands keep
+    /// compacted start rows (see `crate::kv_cache::build_partial_prefill_plan`).
+    /// Rebuilt with the partial-prefill plan; `None` when the shared-prefix
+    /// design is inactive for this step.
+    pub d_attn_tiles_pp: Option<GpuBuffer<u8>>,
+    /// Partial-prefill band index slicing `d_attn_tiles_pp`.
+    pub pp_bands: Vec<AttnBand>,
+    /// Fingerprint + shared length the partial-prefill plan was built for.
+    pub pp_fingerprint: u64,
+    pub pp_shared_len: usize,
     pub capacity_tokens: usize,
     pub hidden_dim: usize,
     pub num_heads: usize,
@@ -1780,6 +1869,15 @@ pub struct GpuDiTRunner {
     /// Prefix KV cache requested for this runner (`runtime.use_kv_cache`).
     /// `false` (the default) runs the uncached full-sequence path everywhere.
     pub kv_cache_enabled: bool,
+    /// P3 shared-prefix source: the positive runner's whole-prefix cache,
+    /// read read-only by the uncond runner's decode so the reference-image
+    /// rows are not captured twice under CFG. `None` = independent capture.
+    pub kv_shared: Option<std::sync::Arc<GpuKvCache>>,
+    /// First GLOBAL joint row of this runner's shared prefix (P3): the pos
+    /// runner keeps 0 (whole prefix), the uncond runner carries the shared
+    /// row count so its unique tail cache starts after the shared rows.
+    /// `0` with no `kv_shared` = the uncached/independent path.
+    pub shared_len: usize,
     /// Job fingerprint whose prefix K/V rows are captured in the scratch
     /// cache. `0` = nothing captured yet — the next step is a PREFILL; a
     /// matching fingerprint makes the next step a DECODE step.
@@ -1814,6 +1912,8 @@ impl GpuDiTRunner {
             job_fingerprint: 0,
             txt_cache: None,
             kv_cache_enabled: false,
+            kv_shared: None,
+            shared_len: 0,
             kv_capture_fingerprint: 0,
             timing_enabled: false,
             timing: DiTStageTiming::default(),
@@ -1876,6 +1976,8 @@ impl GpuDiTRunner {
         self.projections = None;
         self.txt_cache = None;
         self.job_fingerprint = 0;
+        self.kv_shared = None;
+        self.shared_len = 0;
         self.kv_capture_fingerprint = 0;
         if let Some(s) = &self.stream {
             let _ = s.synchronize();
@@ -2145,8 +2247,12 @@ impl GpuDiTRunner {
                     || s.dequant_workspace_elements < dequant_workspace_elements
                     || kv_cache.is_some()
                         && (s.kv_cache.is_none()
-                            || s.kv_cache.as_ref().is_some_and(|c| {
-                                c.prefix_len != kv_cache.as_ref().unwrap().prefix_len
+                            || !s.kv_cache.as_deref().is_some_and(|c| {
+                                let r = kv_cache.as_ref().unwrap();
+                                c.prefix_len == r.prefix_len
+                                    && c.layers.len() == r.num_layers
+                                    && c.storage == r.storage
+                                    && c.row_offset == r.row_offset
                             }))
             }
             None => true,
@@ -2230,6 +2336,20 @@ impl GpuDiTRunner {
                 }
                 None => None,
             };
+            // P3 shared-prefix design: the partial-prefill tile plan covers
+            // the uncond runner's band rows (unique trailing text + target),
+            // tiles lifted to GLOBAL joint coordinates, bands compacted.
+            let pp_plan = partial_prefill_plan_for(kv_cache, layout)?;
+            let d_attn_tiles_pp = match &pp_plan {
+                Some(plan) => {
+                    let bytes = decode_plan_bytes(plan);
+                    Some(match stream {
+                        Some(st) => GpuBuffer::from_host_slice_async(&bytes, st)?,
+                        None => GpuBuffer::from_host_slice(&bytes)?,
+                    })
+                }
+                None => None,
+            };
 
             self.scratch = Some(GpuDiTScratch {
                 d_normed,
@@ -2265,6 +2385,10 @@ impl GpuDiTRunner {
                 decode_bands: decode_plan.map(|p| p.bands).unwrap_or_default(),
                 decode_fingerprint: self.job_fingerprint,
                 decode_prefix: kv_cache.map(|r| r.prefix_len).unwrap_or(0),
+                d_attn_tiles_pp,
+                pp_bands: pp_plan.map(|p| p.bands).unwrap_or_default(),
+                pp_fingerprint: self.job_fingerprint,
+                pp_shared_len: kv_cache.map(|r| r.row_offset).unwrap_or(0),
                 capacity_tokens: num_tokens,
                 hidden_dim,
                 num_heads,
@@ -2344,6 +2468,32 @@ impl GpuDiTRunner {
                 }
                 s.decode_fingerprint = self.job_fingerprint;
                 s.decode_prefix = want_prefix;
+            }
+            // P3 shared-prefix design: rebuild the partial-prefill table when
+            // the job or the shared length changed (the table is only needed
+            // when the design is active, i.e. shared rows > 0).
+            let want_shared = kv_cache.map(|r| r.row_offset).unwrap_or(0);
+            if s.pp_fingerprint != self.job_fingerprint
+                || s.pp_shared_len != want_shared
+                || (want_shared > 0 && s.d_attn_tiles_pp.is_none())
+            {
+                let pp_plan = partial_prefill_plan_for(kv_cache, layout)?;
+                match pp_plan {
+                    Some(plan) => {
+                        let bytes = decode_plan_bytes(&plan);
+                        s.d_attn_tiles_pp = Some(match stream {
+                            Some(st) => GpuBuffer::from_host_slice_async(&bytes, st)?,
+                            None => GpuBuffer::from_host_slice(&bytes)?,
+                        });
+                        s.pp_bands = plan.bands;
+                    }
+                    None => {
+                        s.d_attn_tiles_pp = None;
+                        s.pp_bands = Vec::new();
+                    }
+                }
+                s.pp_fingerprint = self.job_fingerprint;
+                s.pp_shared_len = want_shared;
             }
             ensure_kv_cache(s, kv_cache, hidden_dim, num_tokens)?;
         }
@@ -2846,11 +2996,24 @@ impl GpuDiTRunner {
             let scratch = self.scratch.as_mut().ok_or_else(|| {
                 DitError::InvalidShape("KV capture needs the step scratch".to_string())
             })?;
-            let cache = scratch.kv_cache.as_mut().ok_or_else(|| {
-                DitError::InvalidShape(
-                    "KV capture needs the prefix cache (runtime.use_kv_cache)".to_string(),
-                )
-            })?;
+            // P3: the cache may be shared (the uncond runner holds an Arc
+            // clone of the pos cache). Capture writes require unique
+            // ownership — `Arc::get_mut` succeeds exactly when the clone has
+            // not been handed out yet (the pos capture runs before the model
+            // wires `kv_shared`). The source offset is the cache's GLOBAL
+            // row_offset: 0 for the whole-prefix pos cache, `shared_len` for
+            // the uncond runner's unique-tail cache.
+            let cache = scratch
+                .kv_cache
+                .as_mut()
+                .and_then(|c| std::sync::Arc::get_mut(c))
+                .ok_or_else(|| {
+                    DitError::InvalidShape(
+                        "KV capture needs unique ownership of the prefix cache".to_string(),
+                    )
+                })?;
+            debug_assert_eq!(cache.prefix_len, prefix_len);
+            let src_offset = cache.row_offset * hidden_dim;
             let Some(layer) = cache.layers.get_mut(block_idx) else {
                 return Err(DitError::InvalidShape(format!(
                     "KV capture: no cache slot for block {block_idx}"
@@ -2862,10 +3025,21 @@ impl GpuDiTRunner {
                     v: v_cache,
                 } => {
                     let stream = self.stream.as_ref();
-                    let k =
-                        k_cache.copy_range_from_device_async(&scratch.d_kn, 0, 0, count, stream);
+                    let k = k_cache.copy_range_from_device_async(
+                        &scratch.d_kn,
+                        src_offset,
+                        0,
+                        count,
+                        stream,
+                    );
                     let v = k.and_then(|()| {
-                        v_cache.copy_range_from_device_async(&scratch.d_v, 0, 0, count, stream)
+                        v_cache.copy_range_from_device_async(
+                            &scratch.d_v,
+                            src_offset,
+                            0,
+                            count,
+                            stream,
+                        )
                     });
                     v.map(|()| 2u64)
                 }
@@ -2873,8 +3047,10 @@ impl GpuDiTRunner {
                     k: k_host,
                     v: v_host,
                 } => {
-                    let k = scratch.d_kn.copy_range_to_host(0, count, k_host, None);
-                    let v = k.and_then(|()| scratch.d_v.copy_range_to_host(0, count, v_host, None));
+                    let k =
+                        scratch.d_kn.copy_range_to_host(src_offset, count, k_host, None);
+                    let v =
+                        k.and_then(|()| scratch.d_v.copy_range_to_host(src_offset, count, v_host, None));
                     v.map(|()| 2u64)
                 }
             }
@@ -2982,21 +3158,36 @@ impl GpuDiTRunner {
         }
 
         let mut scratch = self.scratch.take().unwrap();
-        let cache = scratch.kv_cache.as_mut().ok_or_else(|| {
-            DitError::InvalidShape(
-                "KV-cache decode needs the prefix cache (runtime.use_kv_cache)".to_string(),
-            )
-        })?;
-        if cache.prefix_len != prefix_len || cache.layers.len() <= block.block_idx() {
+        // P3 shared-prefix design: the uncond runner's own cache holds only
+        // its unique trailing rows (`row_offset = shared_len`); its shared
+        // rows come from the pos runner's cache (`kv_shared`, read-only).
+        // The pos runner keeps the whole-prefix cache (row_offset 0) and
+        // refills single-source. Capture writes require unique ownership —
+        // `Arc::get_mut` succeeds exactly when the pos runner has not handed
+        // its cache out as a shared clone yet (the model clears the uncond
+        // runner's `kv_shared` at the top of every pos forward).
+        let cache = scratch
+            .kv_cache
+            .as_mut()
+            .and_then(|c| std::sync::Arc::get_mut(c))
+            .ok_or_else(|| {
+                DitError::InvalidShape(
+                    "KV-cache decode needs unique ownership of the prefix cache".to_string(),
+                )
+            })?;
+        let shared_len = cache.row_offset;
+        let unique_len = cache.prefix_len;
+        if shared_len + unique_len != prefix_len || cache.layers.len() <= block.block_idx() {
             return Err(DitError::InvalidShape(format!(
-                "KV-cache decode: cache sized for prefix {} with {} layers does not match \
-                 block {} at prefix {prefix_len}",
-                cache.prefix_len,
+                "KV-cache decode: cache sized for rows [{shared_len}, {}) with {} layers does \
+                 not match block {} at prefix {prefix_len}",
+                shared_len + unique_len,
                 cache.layers.len(),
                 block.block_idx()
             )));
         }
-        let Some(layer) = cache.layers.get_mut(block.block_idx()) else {
+        let shared = self.kv_shared.as_deref();
+        let Some(layer) = cache.layers.get(block.block_idx()) else {
             unreachable!("checked above");
         };
         let dec_tiles = scratch.d_attn_tiles_dec.as_ref().ok_or_else(|| {
@@ -3014,46 +3205,39 @@ impl GpuDiTRunner {
         //    back over PCIe (async H2D — same stream as the block's kernels,
         //    so stream order keeps every read behind the copy; the pinned
         //    rows were written once at prefill and are never mutated again).
+        //    P3: two sources for the uncond runner — shared rows
+        //    `[0, shared_len)` from the pos cache, unique rows
+        //    `[shared_len, prefix_len)` from the own cache. The pos runner
+        //    (`shared_len = 0`) stages its whole prefix single-source.
         let prefix_elems = prefix_len * hidden_dim;
-        match layer {
-            KvLayerPair::Device {
-                k: k_cache,
-                v: v_cache,
-            } => {
-                scratch.d_kn.copy_range_from_device_async(
-                    k_cache,
-                    0,
-                    0,
-                    prefix_elems,
-                    self.stream.as_ref(),
-                )?;
-                scratch.d_v.copy_range_from_device_async(
-                    v_cache,
-                    0,
-                    0,
-                    prefix_elems,
-                    self.stream.as_ref(),
-                )?;
-            }
-            KvLayerPair::Host {
-                k: k_host,
-                v: v_host,
-            } => {
-                scratch.d_kn.copy_range_from_host_async(
-                    k_host,
-                    0,
-                    prefix_elems,
-                    self.stream.as_ref(),
-                )?;
-                scratch.d_v.copy_range_from_host_async(
-                    v_host,
-                    0,
-                    prefix_elems,
-                    self.stream.as_ref(),
-                )?;
-            }
+        let shared_elems = shared_len * hidden_dim;
+        let unique_elems = unique_len * hidden_dim;
+        if let Some(shared_cache) = shared {
+            let shared_layer = shared_cache.layers.get(block.block_idx()).ok_or_else(|| {
+                DitError::InvalidShape(format!(
+                    "KV-cache decode: shared cache has no slot for block {}",
+                    block.block_idx()
+                ))
+            })?;
+            refill_staging_from_kv_layer(
+                &mut scratch.d_kn,
+                &mut scratch.d_v,
+                self.stream.as_ref(),
+                &mut self.step_perf,
+                shared_layer,
+                0,
+                shared_elems,
+            )?;
         }
-        self.step_perf.kv_copies += 2;
+        refill_staging_from_kv_layer(
+            &mut scratch.d_kn,
+            &mut scratch.d_v,
+            self.stream.as_ref(),
+            &mut self.step_perf,
+            layer,
+            shared_elems,
+            unique_elems,
+        )?;
         self.step_perf.kv_ms += t_kv.elapsed().as_secs_f64() * 1000.0;
 
         // Decode rows are all target rows: modulation row 0 (the sampled
@@ -3395,6 +3579,503 @@ impl GpuDiTRunner {
         self.mark(DiTStage::Norms)?;
 
         scratch.decode_bands = decode_bands;
+        self.scratch = Some(scratch);
+        self.timing.blocks += 1;
+        self.step_perf.blocks += 1;
+
+        // End of block cooperative yield
+        let t_yield = Instant::now();
+        let yielded = self.scheduler.step_and_yield_hip(self.stream.as_ref())?;
+        self.note_yield(t_yield.elapsed(), yielded);
+
+        Ok(())
+    }
+
+    /// Forward pass through one GPU block on the uncond runner's PARTIAL-
+    /// PREFILL step (P3 shared-prefix design): the rows `[shared_len,
+    /// seq_len)` of the joint sequence — the unique trailing text plus the
+    /// target image — run as a compacted band while the shared reference-
+    /// image rows are served as read-only keys from the pos runner's cache
+    /// (`kv_shared`). This eliminates the neg step-1 prefill over the shared
+    /// prefix: the band is `unique + target` rows instead of the whole
+    /// prefix, and the neg cache captures only the unique rows.
+    ///
+    /// Coordinate contract (the partial-prefill analogue of the decode path):
+    /// - the tile table (`d_attn_tiles_pp`) carries GLOBAL joint coordinates
+    ///   — the softmax causal predicate looks a query row up by its GLOBAL
+    ///   position (`row_abs = q0 + r`), so text-tile masks see the true
+    ///   bounds the uncached full-sequence run would;
+    /// - the bands keep COMPACTED start rows — the QK/PV GEMMs index the
+    ///   compacted Q/out rows with them and derive the global softmax offset
+    ///   (`shared_len + band.start_row`) themselves;
+    /// - the staging K/V heads refill two-source: shared rows `[0,
+    ///   shared_len)` from the pos cache, the band's unique rows computed
+    ///   here (K written straight into the staging tail via the offset
+    ///   kernels, V scattered from the compacted staging);
+    /// - RoPE uses the tables of the rows' GLOBAL positions (offset
+    ///   `shared_len`).
+    ///
+    /// The flash fallback does NOT run here: the flash kernel loads Q at the
+    /// tile's `q_start`, which is global in this table while the Q buffers
+    /// are compacted — the two coordinate schemes cannot both hold for the
+    /// mixed text/image bands. A band the materialized library cannot serve
+    /// fails loud instead (the KV-cache path already requires the
+    /// materialized geometry, so this only triggers on an exotic dispatch
+    /// failure).
+    ///
+    /// Bit-exactness against the independent full-prefill run is the same
+    /// empirical, test-enforced property as the decode path: identical
+    /// kernels over identical row contents, key order preserved, m-invariance
+    /// / no split-k on gfx1201 — the band grid differs from the full-sequence
+    /// run's, so a few GEMM plans are new.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_block_gpu_partial_prefill(
+        &mut self,
+        block: &GpuBlockWeights,
+        d_x: &mut GpuBuffer<bf16>,
+        _mod_params: &ModulationParams,
+        rope: &RopeTables,
+        layout: &JointLayout,
+        hidden_dim: usize,
+        num_heads: usize,
+    ) -> Result<(), DitError> {
+        let num_tokens = d_x.len() / hidden_dim; // compacted band rows
+        let seq_len = layout.seq_len;
+        let shared_len = self.shared_len;
+        if shared_len == 0 || self.kv_shared.is_none() {
+            return Err(DitError::InvalidShape(
+                "partial prefill needs the shared-prefix source (kv_shared)".to_string(),
+            ));
+        }
+        let band_len = seq_len - shared_len;
+        if num_tokens != band_len {
+            return Err(DitError::InvalidShape(format!(
+                "device sequence holds {num_tokens} band rows but the layout describes {band_len}"
+            )));
+        }
+        let head_dim = hidden_dim / num_heads;
+        if rope.half_dim * 2 != head_dim {
+            return Err(DitError::InvalidShape(format!(
+                "rope half_dim {} must equal head_dim / 2 {}",
+                rope.half_dim,
+                head_dim / 2
+            )));
+        }
+        if head_dim != ATTN_HEAD_DIM {
+            return Err(DitError::InvalidShape(
+                "the shared-prefix partial prefill requires the materialized attention \
+                 geometry (head_dim {ATTN_HEAD_DIM}, got {head_dim}); set \
+                 runtime.use_kv_cache = false for this model"
+                    .to_string(),
+            ));
+        }
+        let intermediate_dim = block.intermediate_dim(hidden_dim);
+
+        if self.scratch.is_none() {
+            return Err(DitError::InvalidShape(
+                "partial prefill needs the step scratch (call prepare_step_scratch first)"
+                    .to_string(),
+            ));
+        }
+        if !matches!(attention_path(), AttentionPath::Materialized) {
+            return Err(DitError::InvalidShape(
+                "the shared-prefix partial prefill requires KOKORIN_ATTN=mat (or unset)".to_string(),
+            ));
+        }
+
+        let mut scratch = self.scratch.take().unwrap();
+        // Unique ownership: the caller's capture (after this block) writes
+        // through Arc::get_mut; the pos cache is read read-only here.
+        let cache = scratch
+            .kv_cache
+            .as_mut()
+            .and_then(|c| std::sync::Arc::get_mut(c))
+            .ok_or_else(|| {
+                DitError::InvalidShape(
+                    "partial prefill needs unique ownership of the prefix cache".to_string(),
+                )
+            })?;
+        let unique_len = cache.prefix_len;
+        if cache.row_offset != shared_len
+            || shared_len + unique_len != layout.prefix_len
+            || cache.layers.len() <= block.block_idx()
+        {
+            return Err(DitError::InvalidShape(format!(
+                "partial prefill: cache sized for rows [{shared_len}, {}) with {} layers \
+                 does not match block {} at prefix {}",
+                shared_len + unique_len,
+                cache.layers.len(),
+                block.block_idx(),
+                layout.prefix_len
+            )));
+        }
+        let shared = self.kv_shared.as_deref();
+        let pp_tiles = scratch.d_attn_tiles_pp.as_ref().ok_or_else(|| {
+            DitError::InvalidShape(
+                "partial prefill needs the partial-prefill tile table".to_string(),
+            )
+        })?;
+        let pp_bands = std::mem::take(&mut scratch.pp_bands);
+
+        // Modulation split in compacted band coordinates: rows [0, unique_len)
+        // are the unique trailing text (prefix rows — t = 0 / row 1); rows
+        // [unique_len, band_len) are the target (sampled / row 0).
+        let split = unique_len;
+
+        let t_kv = Instant::now();
+        // 1. Refill the staging heads' shared rows from the pos cache. The
+        //    band's unique rows are written below (K via the offset kernels,
+        //    V via the compacted scatter) — both land before the Kᵀ staging.
+        let shared_elems = shared_len * hidden_dim;
+        let band_elems = num_tokens * hidden_dim;
+        if let Some(shared_cache) = shared {
+            let shared_layer = shared_cache.layers.get(block.block_idx()).ok_or_else(|| {
+                DitError::InvalidShape(format!(
+                    "partial prefill: shared cache has no slot for block {}",
+                    block.block_idx()
+                ))
+            })?;
+            refill_staging_from_kv_layer(
+                &mut scratch.d_kn,
+                &mut scratch.d_v,
+                self.stream.as_ref(),
+                &mut self.step_perf,
+                shared_layer,
+                0,
+                shared_elems,
+            )?;
+        }
+        self.step_perf.kv_ms += t_kv.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. img_norm1 + row-selected modulation over the band rows.
+        layernorm_bf16(
+            d_x,
+            &mut scratch.d_normed,
+            num_tokens,
+            hidden_dim,
+            DIT_EPS,
+            self.stream.as_ref(),
+        )?;
+        modulation_rows_bf16(
+            &scratch.d_normed,
+            &scratch.d_scale_attn,
+            &mut scratch.d_mod_in,
+            num_tokens,
+            hidden_dim,
+            split,
+            self.stream.as_ref(),
+        )?;
+        self.mark(DiTStage::Norms)?;
+
+        // 3. Banded Q, K, V GEMMs over the compacted band rows.
+        let m = num_tokens as u32;
+        let k = hidden_dim as u32;
+        let n = hidden_dim as u32;
+
+        let t_mat = Instant::now();
+        let w_q = materialize_weight(
+            &mut scratch.d_w_t,
+            block.weight(BlockWeightKind::AttnQ),
+            self.stream.as_ref(),
+            &mut self.step_perf,
+        )?;
+        self.step_perf.materialize_ms += t_mat.elapsed().as_secs_f64() * 1000.0;
+        let t_gemm = Instant::now();
+        self.dispatch_banded_gemm(&scratch.d_mod_in, w_q, &mut scratch.d_q, m, n, k)?;
+        self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
+        let t_mat = Instant::now();
+        let w_k = materialize_weight(
+            &mut scratch.d_w_t,
+            block.weight(BlockWeightKind::AttnK),
+            self.stream.as_ref(),
+            &mut self.step_perf,
+        )?;
+        self.step_perf.materialize_ms += t_mat.elapsed().as_secs_f64() * 1000.0;
+        let t_gemm = Instant::now();
+        self.dispatch_banded_gemm(&scratch.d_mod_in, w_k, &mut scratch.d_k, m, n, k)?;
+        self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
+        let t_mat = Instant::now();
+        let w_v = materialize_weight(
+            &mut scratch.d_w_t,
+            block.weight(BlockWeightKind::AttnV),
+            self.stream.as_ref(),
+            &mut self.step_perf,
+        )?;
+        self.step_perf.materialize_ms += t_mat.elapsed().as_secs_f64() * 1000.0;
+        let t_gemm = Instant::now();
+        self.dispatch_banded_gemm(
+            &scratch.d_mod_in,
+            w_v,
+            &mut cache.d_v_compact,
+            m,
+            n,
+            k,
+        )?;
+        self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
+        self.mark(DiTStage::Qkv)?;
+
+        // 4. Scatter the band's unique V rows into the staging tail
+        //    [shared_len, seq_len).
+        let t_kv = Instant::now();
+        scratch.d_v.copy_range_from_device_async(
+            &cache.d_v_compact,
+            0,
+            shared_elems,
+            band_elems,
+            self.stream.as_ref(),
+        )?;
+        self.step_perf.kv_copies += 1;
+        self.step_perf.kv_ms += t_kv.elapsed().as_secs_f64() * 1000.0;
+
+        // 5. QK RMSNorm: Q into the compacted buffer, K straight into the
+        //    staging tail (the head holds the refilled shared rows).
+        rmsnorm_bf16(
+            &scratch.d_q,
+            Some(block.q_norm()),
+            &mut scratch.d_qn,
+            num_tokens * num_heads,
+            head_dim,
+            DIT_EPS,
+            self.stream.as_ref(),
+        )?;
+        rmsnorm_bf16_offset(
+            &scratch.d_k,
+            0,
+            Some(block.k_norm()),
+            &mut scratch.d_kn,
+            shared_elems,
+            num_tokens * num_heads,
+            head_dim,
+            DIT_EPS,
+            self.stream.as_ref(),
+        )?;
+        // 6. Adjacent-pair RoPE over the band rows with the tables of their
+        //    GLOBAL positions (compacted row i ⇔ global row shared_len + i):
+        //    Q rotates in the compacted buffer, K in the staging tail.
+        rope_tokens_bf16_offset(
+            &mut scratch.d_qn,
+            0,
+            Some((&mut scratch.d_kn, shared_elems)),
+            &scratch.d_cos,
+            shared_len,
+            &scratch.d_sin,
+            shared_len,
+            num_tokens,
+            num_heads,
+            head_dim,
+            self.stream.as_ref(),
+        )?;
+        self.mark(DiTStage::QkNormRope)?;
+
+        // 7. Attention: Kᵀ staging over the FULL sequence (shared head +
+        //    fresh unique rows), then the per-band materialized path in
+        //    compacted-row coordinates against the GLOBAL tile table.
+        let t_attn = Instant::now();
+        attention_transpose_kt_full(
+            &scratch.d_kn,
+            &mut scratch.d_attn_kt,
+            seq_len,
+            num_heads,
+            head_dim,
+            self.stream.as_ref(),
+        )?;
+        let kv = layout.key_valid.as_ref().map(|_| &scratch.d_key_valid);
+        for band in pp_bands.iter() {
+            let spec =
+                TileSpec::banded(band.start_row, band.rows, (num_heads * head_dim) as u32, 1)?;
+            // No flash fallback in the mixed text/image bands (see the fn
+            // doc): fail loud when the library cannot serve the band.
+            let dispatched = attention_matmul_qk_band(
+                &mut self.guard,
+                &spec,
+                &scratch.d_qn,
+                &scratch.d_attn_kt,
+                &mut scratch.d_attn_s,
+                band.rows as usize,
+                band.width as usize,
+                band.start_row as usize,
+                seq_len,
+                num_heads,
+                head_dim,
+                self.stream.as_ref(),
+            )?;
+            if !dispatched {
+                return Err(DitError::InvalidShape(format!(
+                    "partial prefill: band at compacted row {} could not be served by the \
+                     materialized attention library (no libhipblaslt / no algo / dispatch \
+                     failure) and the flash fallback does not apply to mixed bands — set \
+                     runtime.use_kv_cache = false to run the independent full prefill",
+                    band.start_row
+                )));
+            }
+            attention_softmax_inplace(
+                &mut self.guard,
+                &spec,
+                &mut scratch.d_attn_s,
+                Some(&scratch.d_image_ids),
+                kv,
+                pp_tiles,
+                band.tile_offset,
+                band.tile_count,
+                band.rows as usize,
+                band.width as usize,
+                shared_len + band.start_row as usize,
+                num_heads,
+                head_dim,
+                self.stream.as_ref(),
+            )?;
+            let dispatched = attention_matmul_pv_band(
+                &mut self.guard,
+                &spec,
+                &scratch.d_attn_s,
+                &scratch.d_v,
+                &mut scratch.d_ctx,
+                band.rows as usize,
+                band.width as usize,
+                band.start_row as usize,
+                seq_len,
+                num_heads,
+                head_dim,
+                self.stream.as_ref(),
+            )?;
+            if !dispatched {
+                return Err(DitError::InvalidShape(format!(
+                    "partial prefill: PV band at compacted row {} could not be served by \
+                     the materialized attention library",
+                    band.start_row
+                )));
+            }
+        }
+        self.step_perf.attn_ms += t_attn.elapsed().as_secs_f64() * 1000.0;
+        self.mark(DiTStage::Attention)?;
+
+        // 8. Attn out GEMM on GPU (to_out.0; Dropout(0) is identity).
+        let t_mat = Instant::now();
+        let w_out = materialize_weight(
+            &mut scratch.d_w_t,
+            block.weight(BlockWeightKind::AttnOut),
+            self.stream.as_ref(),
+            &mut self.step_perf,
+        )?;
+        self.step_perf.materialize_ms += t_mat.elapsed().as_secs_f64() * 1000.0;
+        let t_gemm = Instant::now();
+        self.dispatch_banded_gemm(&scratch.d_ctx, w_out, &mut scratch.d_attn_out, m, n, k)?;
+        self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
+        self.mark(DiTStage::Qkv)?;
+
+        // 9. Gated attention residual: d_x += tanh(gate_row) * attn_out.
+        gate_residual_rows_bf16(
+            d_x,
+            &scratch.d_gate_attn,
+            &scratch.d_attn_out,
+            num_tokens,
+            hidden_dim,
+            split,
+            self.stream.as_ref(),
+        )?;
+        self.mark(DiTStage::Norms)?;
+
+        // 10. img_norm2 + row-selected modulation.
+        layernorm_bf16(
+            d_x,
+            &mut scratch.d_normed,
+            num_tokens,
+            hidden_dim,
+            DIT_EPS,
+            self.stream.as_ref(),
+        )?;
+        modulation_rows_bf16(
+            &scratch.d_normed,
+            &scratch.d_scale_mlp,
+            &mut scratch.d_mod_in,
+            num_tokens,
+            hidden_dim,
+            split,
+            self.stream.as_ref(),
+        )?;
+        self.mark(DiTStage::Norms)?;
+
+        // 11. FFN gate and up banded GEMMs on GPU.
+        let inter_u32 = intermediate_dim as u32;
+        let t_mat = Instant::now();
+        let w_gate = materialize_weight(
+            &mut scratch.d_w_t,
+            block.weight(BlockWeightKind::MlpGate),
+            self.stream.as_ref(),
+            &mut self.step_perf,
+        )?;
+        self.step_perf.materialize_ms += t_mat.elapsed().as_secs_f64() * 1000.0;
+        let t_gemm = Instant::now();
+        self.dispatch_banded_gemm(
+            &scratch.d_mod_in,
+            w_gate,
+            &mut scratch.d_gate,
+            m,
+            inter_u32,
+            k,
+        )?;
+        self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
+        let t_mat = Instant::now();
+        let w_proj = materialize_weight(
+            &mut scratch.d_w_t,
+            block.weight(BlockWeightKind::MlpProj),
+            self.stream.as_ref(),
+            &mut self.step_perf,
+        )?;
+        self.step_perf.materialize_ms += t_mat.elapsed().as_secs_f64() * 1000.0;
+        let t_gemm = Instant::now();
+        self.dispatch_banded_gemm(
+            &scratch.d_mod_in,
+            w_proj,
+            &mut scratch.d_up,
+            m,
+            inter_u32,
+            k,
+        )?;
+        self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
+
+        // 12. SwiGLU activation on GPU: silu(gate) * proj.
+        kokorin_backend::swiglu_bf16(
+            &scratch.d_gate,
+            &scratch.d_up,
+            &mut scratch.d_hidden,
+            self.stream.as_ref(),
+        )?;
+
+        // 13. FFN down banded GEMM on GPU.
+        let t_mat = Instant::now();
+        let w_down = materialize_weight(
+            &mut scratch.d_w_t,
+            block.weight(BlockWeightKind::MlpDown),
+            self.stream.as_ref(),
+            &mut self.step_perf,
+        )?;
+        self.step_perf.materialize_ms += t_mat.elapsed().as_secs_f64() * 1000.0;
+        let t_gemm = Instant::now();
+        self.dispatch_banded_gemm(
+            &scratch.d_hidden,
+            w_down,
+            &mut scratch.d_down,
+            m,
+            k,
+            inter_u32,
+        )?;
+        self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
+        self.mark(DiTStage::Mlp)?;
+
+        // 14. Gated MLP residual: d_x += tanh(gate_row) * down.
+        gate_residual_rows_bf16(
+            d_x,
+            &scratch.d_gate_mlp,
+            &scratch.d_down,
+            num_tokens,
+            hidden_dim,
+            split,
+            self.stream.as_ref(),
+        )?;
+        self.mark(DiTStage::Norms)?;
+
+        scratch.pp_bands = pp_bands;
         self.scratch = Some(scratch);
         self.timing.blocks += 1;
         self.step_perf.blocks += 1;
