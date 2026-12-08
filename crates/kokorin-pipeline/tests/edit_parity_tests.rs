@@ -670,11 +670,11 @@ fn test_e2e_edit_denoise_and_decode_parity_gate() {
     assert!(output.rgb.iter().any(|&b| b > 0));
 
     // 4. Preview generation cadence: preview_every = 1 means 3 preview frames.
-    //    Previews use the t2i bounded-crop mechanism (center crop + 2 latent px
-    //    trim): at 256x256 the 16x16 latent grid crops to 16x16, trims to
-    //    12x12 latents = 192x192 px — not a full-resolution decode.
+    //    Previews are the one fast mechanism (the fast PCA projection at
+    //    1/4 resolution): at 256x256 the 16x16 latent grid projects to
+    //    16x16 px and upscales to 64x64 — never a VAE decode.
     assert_eq!(output.previews.len(), steps);
-    let expected_preview_px = 192u32;
+    let expected_preview_px = 64u32;
     for preview in &output.previews {
         assert_eq!(preview.width, expected_preview_px);
         assert_eq!(preview.height, expected_preview_px);

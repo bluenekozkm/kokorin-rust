@@ -42,6 +42,8 @@ pub mod params;
 pub mod perf;
 pub mod phase;
 pub mod slots;
+pub mod step;
+pub mod t2i;
 
 pub use bench::{run_bench, BenchParams, BenchReport, RunRecord, StageRecord};
 pub use denoise::{run_denoise_job, select_embed_key};
@@ -51,8 +53,8 @@ pub use embed::run_embed_job;
 pub use error::JobError;
 pub use events::{JobEvent, JobHooks, JobPhase};
 pub use media::{
-    compute_multimodal_embed, encode_rgb_png, fast_preview_png, flatten_rgba,
-    load_reference_images, resolve_cache_path, save_image, save_rgb_image,
+    compute_multimodal_embed, encode_rgb_png, flatten_rgba, load_reference_images,
+    resolve_cache_path, save_image, save_rgb_image, store_preview_frame,
     tokenize_multimodal_prompt, tokenize_prompt, MAX_REF_SIDE,
 };
 pub use params::{DenoiseJobParams, EditJobParams, EmbedJobParams, GenerationJobParams};

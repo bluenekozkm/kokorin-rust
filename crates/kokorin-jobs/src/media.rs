@@ -9,7 +9,8 @@ use kokorin_encoder::{
 };
 use kokorin_pipeline::edit::{calculate_dimensions, resize_lanczos_rgb, ReferenceImage, MAX_REFS};
 use kokorin_pipeline::error::PipelineError;
-use kokorin_vae::fast_latent_to_rgb;
+use kokorin_pipeline::preview::PreviewFrame;
+use kokorin_store::Store;
 use sha2::{Digest, Sha256};
 
 use crate::error::JobError;
@@ -503,11 +504,32 @@ pub fn save_rgb_image(path: &Path, pixels: &[u8], width: u32, height: u32) -> Re
     save_image(path, pixels, width, height)
 }
 
-/// Encodes an ultra-fast preview frame (<2ms) from intermediate denoise
-/// latents as PNG bytes, ready for the content-addressed store.
-pub fn fast_preview_png(cur_latents: &[f32], height: u32, width: u32) -> Result<Vec<u8>, JobError> {
-    let channels = 64;
-    let (rgb, pw, ph) = fast_latent_to_rgb(cur_latents, height, width, channels, 4)
-        .map_err(|e| JobError::Other(e.to_string()))?;
-    encode_rgb_png(&rgb, pw, ph)
+/// Stores one preview frame inline during denoise — non-fatal: a failed
+/// preview never fails the job (the final output is unaffected), but it is
+/// never silent either. Emits the structured `Preview` event on success;
+/// both routes share this policy (the t2i route's original mechanism).
+pub fn store_preview_frame(
+    frame: &PreviewFrame,
+    store: &Store,
+    hooks: &JobHooks,
+    total_steps: usize,
+) {
+    let stored = encode_rgb_png(&frame.rgb, frame.width, frame.height)
+        .and_then(|png| store.put_file(&png, "png").map_err(JobError::from));
+    match stored {
+        Ok(sha) => {
+            hooks.emit(JobEvent::Preview {
+                step: frame.step,
+                sha: sha.clone(),
+            });
+            hooks.emit(JobEvent::Log(format!(
+                "[Preview] Saved fast preview (<2ms): store entry {sha}"
+            )));
+        }
+        Err(e) => hooks.emit(JobEvent::Log(format!(
+            "[Preview] Warning: fast preview failed at step {}/{} (non-fatal): {e}",
+            frame.step + 1,
+            total_steps
+        ))),
+    }
 }

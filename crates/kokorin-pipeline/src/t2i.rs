@@ -8,16 +8,14 @@
 //! - CPU fp32 banded VAE decode to clamped `[-1.0, 1.0]` pixels and interleaved RGB u8 output.
 
 use kokorin_encoder::EncoderOutput;
-use kokorin_vae::{
-    clamp_pixels, denorm_latents, preview_crop_trim, unpack_latents,
-    AutoencoderKLQwenImage21Decoder,
-};
+use kokorin_vae::{AutoencoderKLQwenImage21Decoder, GpuVaeDecoder};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{compute_cache_key, EmbedCache};
 use crate::cancel::CancelToken;
 use crate::denoise::{DenoiseConfig, DenoiseLoop};
 use crate::error::PipelineError;
+use crate::preview::{preview_frame, PreviewFrame};
 use crate::scheduler::FlowMatchEulerDiscreteScheduler;
 
 fn default_cfg() -> f32 {
@@ -81,19 +79,6 @@ impl T2IConfig {
     }
 }
 
-/// A decoded preview frame produced during denoising.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct T2IPreview {
-    /// Step index (0-based) at which this preview was captured.
-    pub step: usize,
-    /// Width of the preview image in pixels.
-    pub width: u32,
-    /// Height of the preview image in pixels.
-    pub height: u32,
-    /// Interleaved RGB bytes `[R, G, B, R, G, B, ...]`.
-    pub rgb: Vec<u8>,
-}
-
 /// Final output of the T2I pipeline generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct T2IOutput {
@@ -104,7 +89,7 @@ pub struct T2IOutput {
     /// Interleaved RGB bytes `[R, G, B, R, G, B, ...]` in `[0, 255]`.
     pub rgb: Vec<u8>,
     /// Intermediate previews generated during the denoising process.
-    pub previews: Vec<T2IPreview>,
+    pub previews: Vec<PreviewFrame>,
 }
 
 /// Deterministic PRNG for standard normal distributed latents N(0, 1).
@@ -167,12 +152,14 @@ pub fn generate_normal_latents(n: usize, seed: u64) -> Vec<f32> {
 
 /// Text-to-Image pipeline runtime for Qwen-Image-2.1.
 ///
-/// Library-only composition: no production route constructs
-/// it — the staged jobs re-implement this flow with real models — but it
-/// stays as the CPU reference harness for the denoise/decode composition
-/// (cancellation, preview cadence, non-square resolutions) and for embed
-/// cache reuse. VRAM phase discipline lives in `kokorin-mem`'s `PhaseChain`
-/// driven by `kokorin-jobs`.
+/// The staged t2i job (`kokorin-jobs`) drives the phase-split API
+/// ([`TextToImagePipeline::prepare_denoise`],
+/// [`TextToImagePipeline::run_denoise_steps`],
+/// [`TextToImagePipeline::decode_target`]) — the same composition shape the
+/// edit route runs through `EditPipeline`. The `generate*` methods stay as
+/// the CPU reference harness (cancellation, preview cadence, non-square
+/// resolutions) and for embed cache reuse. VRAM phase discipline lives in
+/// `kokorin-mem`'s `PhaseChain` driven by `kokorin-jobs`.
 #[derive(Debug)]
 pub struct TextToImagePipeline {
     config: T2IConfig,
@@ -236,6 +223,107 @@ impl TextToImagePipeline {
         &self.denoise_loop
     }
 
+    /// Sets the scheduler up for a target-latent sequence of `seq_len` slots
+    /// and returns the oracle-scaled timesteps (`sigma * 1000`; the DiT step
+    /// divides by 1000). Mirrors `EditPipeline::prepare_denoise`: split out
+    /// of the generation compositions so a phase orchestrator prepares the
+    /// denoise phase itself.
+    pub fn prepare_denoise(&mut self, seq_len: usize) -> Result<Vec<f32>, PipelineError> {
+        self.scheduler.set_timesteps(self.config.steps, seq_len)?;
+        Ok(self.scheduler.timesteps().to_vec())
+    }
+
+    /// Runs the denoise loop over `latents` (mutated in place) with the
+    /// pipeline's scheduler and preview cadence: `step_fn` evaluates one
+    /// velocity prediction per step, `preview_fn` receives every
+    /// [`PreviewFrame`] the cadence produced.
+    ///
+    /// Mirrors `EditPipeline::run_denoise_steps` so a phase orchestrator can
+    /// drive the denoise phase directly. Previews are the one fast
+    /// projection mechanism (see the [`preview`] module) — never a VAE
+    /// decode; storing a frame is the consumer's policy (the jobs layer
+    /// stores previews non-fatally).
+    pub fn run_denoise_steps<F, P>(
+        &mut self,
+        latents: &mut [f32],
+        cancel_token: &CancelToken,
+        step_fn: F,
+        mut preview_fn: P,
+    ) -> Result<(), PipelineError>
+    where
+        F: FnMut(usize, &[f32]) -> Result<Vec<f32>, PipelineError>,
+        P: FnMut(PreviewFrame),
+    {
+        let mut denoise_loop = DenoiseLoop::new(DenoiseConfig {
+            preview_every: self.config.preview_every,
+            ..self.denoise_loop.config().clone()
+        });
+
+        let height = self.config.height;
+        let width = self.config.width;
+        let channels = self.decoder.post_quant_conv.in_channels;
+
+        let loop_res = denoise_loop.run(
+            &self.scheduler,
+            latents,
+            cancel_token,
+            step_fn,
+            |step_idx, cur_latents| {
+                let frame = preview_frame(cur_latents, height, width, channels, step_idx)?;
+                preview_fn(frame);
+                Ok(())
+            },
+        );
+
+        // Sync denoise loop state back
+        self.denoise_loop = denoise_loop;
+        loop_res
+    }
+
+    /// Decodes the final target latents and converts to interleaved RGB:
+    /// `gpu_decoder` (the phase's resident `GpuVaeDecoder`, gpu-banded) when
+    /// given, else the pipeline's CPU decoder (`cpu-fp32` reference).
+    /// Mirrors `EditPipeline::decode_target`.
+    pub fn decode_target(
+        &self,
+        target_latents: &[f32],
+        gpu_decoder: Option<&GpuVaeDecoder>,
+    ) -> Result<(u32, u32, Vec<u8>), PipelineError> {
+        let height = self.config.height;
+        let width = self.config.width;
+        tracing::info!(
+            height,
+            width,
+            band_rows = self.config.band_rows,
+            "final banded VAE decode started"
+        );
+        let t_final_decode = std::time::Instant::now();
+        let decoded = match gpu_decoder {
+            Some(gpu) => gpu.decode_gpu(target_latents, height, width, self.config.band_rows)?,
+            None => self
+                .decoder
+                .decode(target_latents, height, width, self.config.band_rows)?,
+        };
+        tracing::info!(
+            height,
+            width,
+            elapsed_s = t_final_decode.elapsed().as_secs_f32(),
+            "final banded VAE decode finished"
+        );
+        let channels = if decoded.len() >= 4 * (height as usize * width as usize) {
+            4
+        } else {
+            3
+        };
+        let rgb = AutoencoderKLQwenImage21Decoder::to_interleaved(
+            &decoded,
+            channels,
+            height as usize,
+            width as usize,
+        )?;
+        Ok((width, height, rgb))
+    }
+
     /// Generates an image using the default pipeline configuration.
     pub fn generate<F>(
         &mut self,
@@ -250,6 +338,9 @@ impl TextToImagePipeline {
     }
 
     /// Generates an image using the provided `T2IConfig`.
+    ///
+    /// The provided config becomes the pipeline's config for this run, so
+    /// the phase-split methods above drive the whole composition.
     pub fn generate_with_config<F>(
         &mut self,
         config: &T2IConfig,
@@ -259,82 +350,40 @@ impl TextToImagePipeline {
     where
         F: FnMut(usize, &[f32]) -> Result<Vec<f32>, PipelineError>,
     {
-        // 1. Invariants validation
+        // 1. Invariants validation; the run config is the pipeline config.
         config.validate()?;
+        self.config = config.clone();
 
         // 2. Early cancellation check
         cancel_token.check()?;
 
-        // 3. Compute latent spatial grid and configure scheduler
+        // 3. Compute latent spatial grid, configure the scheduler, and
+        //    initialize random normal latents deterministically from the seed
         let hh = 2 * (config.height as usize / 32);
         let ww = 2 * (config.width as usize / 32);
         let seq_len = hh * ww;
         let channels = self.decoder.post_quant_conv.in_channels;
         let total_latents = seq_len * channels;
-
-        self.scheduler.set_timesteps(config.steps, seq_len)?;
-
-        // 4. Initialize random normal latents deterministically from seed
+        self.prepare_denoise(seq_len)?;
         let mut latents = generate_normal_latents(total_latents, config.seed);
 
-        // 5. Execute iterative denoise loop with preview cadence
+        // 4. Iterative denoise loop; previews collected into the output
         let mut previews = Vec::new();
-        let mut denoise_loop = DenoiseLoop::new(DenoiseConfig {
-            preview_every: config.preview_every,
-            ..self.denoise_loop.config().clone()
-        });
+        self.run_denoise_steps(&mut latents, cancel_token, &mut step_fn, |frame| {
+            previews.push(frame);
+        })?;
 
-        let decoder = &self.decoder;
-        let loop_res = denoise_loop.run(
-            &self.scheduler,
-            &mut latents,
-            cancel_token,
-            &mut step_fn,
-            |step_idx, cur_latents| {
-                let preview = decode_preview_latents(
-                    decoder,
-                    cur_latents,
-                    config.height,
-                    config.width,
-                    step_idx,
-                    config.band_rows,
-                )?;
-                previews.push(preview);
-                Ok(())
-            },
-        );
-
-        // Sync denoise loop state back
-        self.denoise_loop = denoise_loop;
-        loop_res?;
-
-        // 6. Cooperative cancellation check before expensive final decode
+        // 5. Cooperative cancellation check before expensive final decode
         cancel_token.check()?;
 
-        // 7. Final decode: VAE remains 100% on CPU (AutoencoderKL banded
-        //    decode in fp32) — the phase orchestrator substitutes the
-        //    resident `GpuVaeDecoder` for the gpu-banded production route.
-        let decoded_img =
-            self.decoder
-                .decode(&latents, config.height, config.width, config.band_rows)?;
-
-        // 8. Convert [-1.0, 1.0] pixels to standard interleaved bytes
-        let channels = if decoded_img.len() >= 4 * (config.height as usize * config.width as usize)
-        {
-            4
-        } else {
-            3
-        };
-        let rgb = AutoencoderKLQwenImage21Decoder::to_interleaved(
-            &decoded_img,
-            channels,
-            config.height as usize,
-            config.width as usize,
-        )?;
+        // 6. Final decode: the CPU banded VAE (the gpu-banded production
+        //    route substitutes the resident `GpuVaeDecoder` via
+        //    `decode_target`).
+        let (width, height, rgb) = self.decode_target(&latents, None)?;
 
         Ok(T2IOutput {
-            width: config.width,
-            height: config.height,
+            width,
+            height,
             rgb,
             previews,
         })
@@ -486,70 +535,4 @@ impl TextToImagePipeline {
             }
         })
     }
-}
-
-/// Decodes a bounded preview frame using center-crop and border trim.
-///
-/// The preview is a center crop of the latent grid (capped at 32x32 latent px
-/// after the 2-latent-px border trim), so a preview decode stays small and
-/// fast regardless of the output resolution — the mechanism the edit route's
-/// previews reuse so they never stall the denoise loop like a full-resolution
-/// decode would.
-pub fn decode_preview_latents(
-    decoder: &AutoencoderKLQwenImage21Decoder,
-    cur_latents: &[f32],
-    height: u32,
-    width: u32,
-    step: usize,
-    band_rows: usize,
-) -> Result<T2IPreview, PipelineError> {
-    let hh = 2 * (height as usize / 32);
-    let ww = 2 * (width as usize / 32);
-    let channels = decoder.post_quant_conv.in_channels;
-
-    let mut unpacked = unpack_latents(cur_latents, 1, channels, height, width)?;
-    denorm_latents(
-        &mut unpacked,
-        &decoder.latents_mean,
-        &decoder.latents_std,
-        channels,
-        hh * ww,
-    )?;
-
-    // Bounded preview: crop to at most 32x32 latents (512x512 px) + 2 latent px trim
-    let trim = if hh > 4 && ww > 4 { 2 } else { 0 };
-    let max_crop = 32 + 2 * trim;
-    let crop_hh = hh.min(max_crop);
-    let crop_ww = ww.min(max_crop);
-
-    let trimmed = preview_crop_trim(&unpacked, hh, ww, channels, crop_hh, crop_ww, trim)?;
-    let final_hh = crop_hh - 2 * trim;
-    let final_ww = crop_ww - 2 * trim;
-
-    let z_post = decoder
-        .post_quant_conv
-        .forward(&trimmed, final_hh, final_ww)?;
-    let mut preview_img = decoder.decode_banded(&z_post, final_hh, final_ww, band_rows, 128)?;
-    clamp_pixels(&mut preview_img, -1.0, 1.0);
-
-    let preview_h = (final_hh * 16) as u32;
-    let preview_w = (final_ww * 16) as u32;
-    let channels = if preview_img.len() >= 4 * (preview_h as usize * preview_w as usize) {
-        4
-    } else {
-        3
-    };
-    let rgb = AutoencoderKLQwenImage21Decoder::to_interleaved(
-        &preview_img,
-        channels,
-        preview_h as usize,
-        preview_w as usize,
-    )?;
-
-    Ok(T2IPreview {
-        step,
-        width: preview_w,
-        height: preview_h,
-        rgb,
-    })
 }

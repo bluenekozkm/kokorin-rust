@@ -3,7 +3,7 @@
 //! tensors, so a CFG-vs-scale-1.0 pixel diff there is vacuous; these pin the
 //! arithmetic itself (swapped sign or wrong scale fails here).
 
-use kokorin_jobs::edit::guided_velocity;
+use kokorin_jobs::step::guided_velocity;
 
 #[test]
 fn guided_velocity_matches_reference_values() {

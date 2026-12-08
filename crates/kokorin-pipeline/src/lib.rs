@@ -11,6 +11,7 @@ pub mod cancel;
 pub mod denoise;
 pub mod edit;
 pub mod error;
+pub mod preview;
 pub mod scheduler;
 pub mod t2i;
 
@@ -25,8 +26,8 @@ pub use edit::{
     EditProgressCallback, ReferenceImage, MAX_REFS,
 };
 pub use error::PipelineError;
+pub use preview::{preview_frame, PreviewFrame};
 pub use scheduler::{FlowMatchEulerDiscreteScheduler, SchedulerConfig};
 pub use t2i::{
-    generate_normal_latents, LatentRng, T2IConfig, T2IOutput, T2IPipeline, T2IPreview,
-    TextToImagePipeline,
+    generate_normal_latents, LatentRng, T2IConfig, T2IOutput, T2IPipeline, TextToImagePipeline,
 };

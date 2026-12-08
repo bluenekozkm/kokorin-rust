@@ -29,8 +29,9 @@ use crate::cache::{combined_ref_sha, compute_cache_key, EmbedCache};
 use crate::cancel::CancelToken;
 use crate::denoise::{DenoiseConfig, DenoiseLoop};
 use crate::error::PipelineError;
+use crate::preview::{preview_frame, PreviewFrame};
 use crate::scheduler::FlowMatchEulerDiscreteScheduler;
-use crate::t2i::{decode_preview_latents, generate_normal_latents, T2IPreview};
+use crate::t2i::generate_normal_latents;
 
 /// Maximum allowed reference images per request.
 pub const MAX_REFS: usize = 10;
@@ -291,7 +292,7 @@ pub struct EditOutput {
     /// Interleaved RGB bytes `[R, G, B, ...]` in `[0, 255]`.
     pub rgb: Vec<u8>,
     /// Intermediate previews generated during denoising.
-    pub previews: Vec<T2IPreview>,
+    pub previews: Vec<PreviewFrame>,
 }
 
 /// Per-step progress callback contract for [`EditPipeline`].
@@ -315,9 +316,9 @@ pub struct EditPipeline {
     /// CPU-only `generate_edit` composition). The GPU ref-encode runs on the
     /// phase's resident `GpuVaeEncoder` instead.
     vae_encoder: AutoencoderKLQwenImage21Encoder,
-    /// CPU VAE decoder: bounded-crop previews during denoise stay CPU, and
-    /// `runtime.decode = cpu-fp32` decodes the target on CPU. The
-    /// gpu-banded final decode runs on the phase's resident `GpuVaeDecoder`.
+    /// CPU VAE decoder: `runtime.decode = cpu-fp32` decodes the target on
+    /// CPU. The gpu-banded final decode runs on the phase's resident
+    /// `GpuVaeDecoder`.
     vae_decoder: AutoencoderKLQwenImage21Decoder,
     embed_cache: EmbedCache,
     progress_cb: Option<Arc<EditProgressCallback>>,
@@ -504,32 +505,33 @@ impl EditPipeline {
     }
 
     /// Runs the denoise loop over `target_latents` (mutated in place) with
-    /// the pipeline's scheduler, preview cadence (bounded crop decode — the
-    /// t2i route's mechanism, so previews never stall the loop) and the
-    /// registered progress callback. `inputs` carries the conditioning the
-    /// step closure receives; `step_fn` evaluates one velocity prediction.
-    /// Split out of `generate_edit` so a phase orchestrator can drive the
-    /// denoise phase directly.
-    pub fn run_denoise_steps<F>(
+    /// the pipeline's scheduler and preview cadence: `step_fn` evaluates one
+    /// velocity prediction per step, `preview_fn` receives every
+    /// [`PreviewFrame`] the cadence produced.
+    ///
+    /// Mirrors [`TextToImagePipeline::run_denoise_steps`] so both routes
+    /// share one composition shape. Split out of `generate_edit` so a phase
+    /// orchestrator can drive the denoise phase directly.
+    pub fn run_denoise_steps<F, P>(
         &mut self,
         target_latents: &mut [f32],
         cancel_token: &CancelToken,
         mut step_fn: F,
-    ) -> Result<Vec<T2IPreview>, PipelineError>
+        mut preview_fn: P,
+    ) -> Result<(), PipelineError>
     where
         F: FnMut(usize, &[f32]) -> Result<Vec<f32>, PipelineError>,
+        P: FnMut(PreviewFrame),
     {
-        let mut previews = Vec::new();
         let mut denoise_loop = DenoiseLoop::new(DenoiseConfig {
             preview_every: self.config.preview_every,
             ..self.denoise_loop.config().clone()
         });
 
-        let decoder = &self.vae_decoder;
-        let band_rows = self.config.band_rows;
         let height = self.config.height;
         let width = self.config.width;
         let total_steps = self.config.steps;
+        let channels = self.vae_decoder.post_quant_conv.in_channels;
         let progress = self.progress_cb.clone();
 
         let loop_res = denoise_loop.run(
@@ -543,38 +545,21 @@ impl EditPipeline {
                 step_fn(step_idx, cur_target_latents)
             },
             |step_idx, cur_target_latents| {
-                // Bounded preview (the t2i mechanism): center crop + border
-                // trim caps each decode at a small fixed crop, so a preview
-                // never stalls the denoise loop the way a full-resolution CPU
-                // VAE decode would. Preview quality is secondary to speed,
-                // and the cost stays visible in the log instead of hiding
-                // inside the step time.
-                let t_preview = std::time::Instant::now();
-                let preview = decode_preview_latents(
-                    decoder,
-                    cur_target_latents,
-                    height,
-                    width,
-                    step_idx,
-                    band_rows,
-                )?;
-                tracing::debug!(
-                    step = step_idx,
-                    preview_w = preview.width,
-                    preview_h = preview.height,
-                    elapsed_s = t_preview.elapsed().as_secs_f32(),
-                    "bounded preview decode finished"
-                );
+                // The one preview mechanism (the t2i route's): a fast
+                // projection of the latent grid at 1/4 resolution — never a
+                // VAE decode — so a preview never stalls the denoise loop at
+                // any output resolution. Storing a frame is the consumer's
+                // policy (the jobs layer stores previews non-fatally).
+                let frame = preview_frame(cur_target_latents, height, width, channels, step_idx)?;
                 if let Some(cb) = progress.as_ref() {
-                    cb(step_idx, total_steps, Some(&preview.rgb));
+                    cb(step_idx, total_steps, Some(&frame.rgb));
                 }
-                previews.push(preview);
+                preview_fn(frame);
                 Ok(())
             },
         );
         self.denoise_loop = denoise_loop;
-        loop_res?;
-        Ok(previews)
+        loop_res
     }
 
     /// Decodes the final target latents and converts to interleaved RGB:
@@ -737,9 +722,11 @@ impl EditPipeline {
         self.prepare_denoise(target_seq_len)?;
         let mut target_latents = generate_normal_latents(total_target_latents, self.config.seed);
 
-        // 6. Denoise loop with previews (CPU decode), then the CPU decode.
+        // 6. Denoise loop with previews (fast projection frames collected
+        // into the output), then the CPU decode.
         let ref_latents = all_ref_latents;
-        let previews = self.run_denoise_steps(
+        let mut previews = Vec::new();
+        self.run_denoise_steps(
             &mut target_latents,
             cancel_token,
             |step_idx, cur_target_latents| {
@@ -751,6 +738,7 @@ impl EditPipeline {
                     neg_embeds.as_ref(),
                 )
             },
+            |frame| previews.push(frame),
         )?;
 
         // 7. Cancellation check before final banded decode

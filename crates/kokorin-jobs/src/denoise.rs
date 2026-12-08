@@ -16,20 +16,22 @@ use kokorin_dit::{BlockStreamer, DitModel};
 use kokorin_encoder::EncoderOutput;
 use kokorin_gguf::GgufFile;
 use kokorin_pipeline::cache::compute_cache_key;
-use kokorin_pipeline::denoise::{should_preview, DenoiseConfig, DenoiseLoop};
-use kokorin_pipeline::scheduler::FlowMatchEulerDiscreteScheduler;
 use kokorin_pipeline::t2i::generate_normal_latents;
+use kokorin_pipeline::t2i::{T2IConfig, TextToImagePipeline};
 use kokorin_store::Store;
 use kokorin_vae::{AutoencoderKLQwenImage21Decoder, GpuVaeDecoder, VaeWeights};
 
-use crate::diag::{emit_vram_watermark, env_flag, sync_device_logged};
+use crate::diag::{emit_vram_watermark, sync_device_logged};
 use crate::dit_setup::derive_dit_config;
 use crate::error::JobError;
 use crate::events::{JobEvent, JobHooks, JobPhase};
-use crate::media::{encode_rgb_png, fast_preview_png};
+use crate::media::{encode_rgb_png, store_preview_frame};
 use crate::params::DenoiseJobParams;
 use crate::phase::{inline_dit, submit_vae_decoder, t2i_plan, DitPhaseSpec, Footprints, PhaseRig};
 use crate::slots::drain;
+use crate::step::{
+    NegativeConditioning, PositiveConditioning, StepInputs, StepRunner, StepRunnerCfg, StepTiming,
+};
 
 /// Resolves which cached embedding stage 2 must denoise.
 ///
@@ -383,15 +385,18 @@ pub(crate) fn run_denoise_job_with(
         )?;
     }
 
-    // Latents initialization
-    let hh = 2 * (params.height as usize / 32);
-    let ww = 2 * (params.width as usize / 32);
-    let seq_len = hh * ww;
-    let channels = dit_model.config.in_channels;
-    let total_latents = seq_len * channels;
-
-    let mut scheduler = FlowMatchEulerDiscreteScheduler::default();
-    scheduler.set_timesteps(params.steps as usize, seq_len)?;
+    // The CPU VAE decoder is resident for the whole job (symmetric with the
+    // edit route): the decode phase consumes the pipeline's `decode_target`,
+    // which uses it for the `cpu-fp32` reference path and the prefetched
+    // `GpuVaeDecoder` on the gpu-banded path.
+    let t_vae = std::time::Instant::now();
+    let vae_weights = VaeWeights::from_file(vae_path)?;
+    let vae_decoder = AutoencoderKLQwenImage21Decoder::from_weights(&vae_weights)?;
+    drop(vae_weights);
+    hooks.emit(JobEvent::Log(format!(
+        "[Stage 2] VAE decoder loaded in {:.2}s",
+        t_vae.elapsed().as_secs_f32()
+    )));
 
     let seed = params
         .seed
@@ -404,6 +409,30 @@ pub(crate) fn run_denoise_job_with(
             r
         });
     hooks.emit(JobEvent::Seed { seed });
+    let preview_every = params
+        .preview_every
+        .unwrap_or(config.runtime.preview_every as u32) as usize;
+
+    // Latents initialization
+    let hh = 2 * (params.height as usize / 32);
+    let ww = 2 * (params.width as usize / 32);
+    let seq_len = hh * ww;
+    let channels = dit_model.config.in_channels;
+    let total_latents = seq_len * channels;
+
+    // The pipeline owns the scheduler and the denoise composition — the same
+    // phase-split API the edit route drives through `EditPipeline`.
+    let t2i_config = T2IConfig {
+        height: params.height,
+        width: params.width,
+        steps: params.steps as usize,
+        seed,
+        true_cfg_scale,
+        preview_every,
+        band_rows: config.runtime.band_rows as usize,
+    };
+    let mut pipeline = TextToImagePipeline::new(t2i_config, vae_decoder);
+    let timesteps = pipeline.prepare_denoise(seq_len)?;
 
     let mut latents = generate_normal_latents(total_latents, seed);
 
@@ -452,223 +481,75 @@ pub(crate) fn run_denoise_job_with(
         None
     };
 
-    let preview_every = params
-        .preview_every
-        .unwrap_or(config.runtime.preview_every as u32) as usize;
-    let mut denoise_loop = DenoiseLoop::new(DenoiseConfig {
-        preview_every,
-        yield_every,
-    });
-    let timesteps = scheduler.timesteps().to_vec();
+    // The shared per-step driver: one implementation serves both denoise
+    // routes (the edit route runs the same driver through `edit.rs`). The
+    // job-invariant conditioning lives here; the loop closure assembles only
+    // the per-step latents and wall anchors.
+    let img_shapes = [(1usize, hh, ww)];
+    let negative = if do_true_cfg {
+        let neg = negative_embed
+            .as_ref()
+            .expect("CFG loads the negative embed above");
+        let neg_mask = neg_image_pad_mask
+            .as_ref()
+            .expect("CFG builds the neg mask above");
+        Some(NegativeConditioning {
+            txt_embeddings: &neg.embeds,
+            image_pad_mask: neg_mask,
+        })
+    } else {
+        None
+    };
+    let mut runner = StepRunner::new(
+        hooks,
+        &mut dit_model,
+        StepRunnerCfg {
+            total_steps: params.steps as usize,
+            hip,
+            positive: PositiveConditioning {
+                txt_embeddings: &embed.embeds,
+                image_pad_mask: &image_pad_mask,
+                img_shapes: &img_shapes,
+            },
+            negative,
+            cfg_scale: true_cfg_scale,
+            watermark_after_first_step: true,
+        },
+    );
 
-    // GPU gap tracking (KOKORIN_GAP_TRACK): duty-cycle sampler plus per-phase
-    // marks for the denoise loop; inert when the env knob is off.
-    let mut gap = crate::gap::GpuGapTracker::from_env();
-    let mut gap_windows: Vec<(std::time::Instant, std::time::Instant)> = Vec::new();
-    let mut gap_prev_end: Option<std::time::Instant> = None;
-    if gap.enabled() {
-        hooks.emit(JobEvent::Log(
-            "[Denoise] GPU gap tracking enabled (KOKORIN_GAP_TRACK)".to_string(),
-        ));
-    }
-
-    // Diagnostic stage breakdown: `KOKORIN_TIMING=1` charges each bucket with a
-    // stream sync, so the numbers are GPU time rather than queue time.
-    let stage_timing = env_flag("KOKORIN_TIMING");
-    if stage_timing {
-        dit_model.set_stage_timing(true);
-        hooks.emit(JobEvent::Log(
-            "[Denoise] Per-stage GPU timing enabled (KOKORIN_TIMING); syncs at every bucket boundary"
-                .to_string(),
-        ));
-    }
-    let mut timing_prev = dit_model.stage_timing_report().unwrap_or_default();
-
-    denoise_loop.run(
-        &scheduler,
+    pipeline.run_denoise_steps(
         &mut latents,
         &hooks.cancel,
         |step_idx, cur_latents| {
-            hooks.emit(JobEvent::Step {
-                step: step_idx,
-                total: params.steps as usize,
-            });
-            // Oracle-scaled timestep: the scheduler stores `sigma * 1000`,
-            // the transformer receives `t / 1000` (upstream diffusers semantics).
-            let t = timesteps[step_idx] / 1000.0;
-            hooks.emit(JobEvent::Log(format!(
-                "[Denoise] Step {}/{} (timestep: {:.4})...",
-                step_idx + 1,
-                params.steps,
-                timesteps[step_idx]
-            )));
-            let cond = kokorin_dit::DitConditioning {
-                txt_embeddings: &embed.embeds,
-                txt_attention_mask: None,
-                image_pad_mask: &image_pad_mask,
-                img_shapes: &[(1usize, hh, ww)],
-                latents: cur_latents,
-            };
+            // Wall anchors at closure entry: the t2i route has no concat
+            // phase, so both anchors share the step start and `concat_ms`
+            // stays 0 — the entry delta then names the banner, the
+            // conditioning assembly and the forward wrapper (microseconds).
             let t_step = std::time::Instant::now();
-            let t_entry = std::time::Instant::now();
-            let mut gpu_perf: Option<kokorin_dit::StepPerf> = None;
-            let v_pos = if hip {
-                match dit_model.forward_gpu(&streamer, &cond, t) {
-                    Ok(v) => {
-                        gpu_perf = Some(dit_model.last_step_perf());
-                        Ok::<Vec<f32>, kokorin_pipeline::PipelineError>(v)
-                    }
-                    Err(e) => {
-                        hooks.emit(JobEvent::Log(format!(
-                            "[Denoise] Warning: GPU forward failed at step {}/{}: {e:?}; \
-                             falling back to CPU streaming (slower)",
-                            step_idx + 1,
-                            params.steps
-                        )));
-                        dit_model
-                            .forward_streaming(&streamer, &cond, t)
-                            .map_err(kokorin_pipeline::PipelineError::DitError)
-                    }
-                }?
-            } else {
-                dit_model.forward_streaming(&streamer, &cond, t)?
-            };
-
-            let v = if do_true_cfg {
-                let neg = negative_embed.as_ref().unwrap();
-                let neg_mask = neg_image_pad_mask.as_ref().unwrap();
-                let cond_neg = kokorin_dit::DitConditioning {
-                    txt_embeddings: &neg.embeds,
-                    txt_attention_mask: None,
-                    image_pad_mask: neg_mask,
-                    img_shapes: &[(1usize, hh, ww)],
+            let t_entry = t_step;
+            runner.step(
+                &mut dit_model,
+                &streamer,
+                step_idx,
+                StepInputs {
+                    timestep: timesteps[step_idx],
                     latents: cur_latents,
-                };
-                let v_neg = if hip {
-                    match dit_model.forward_gpu_uncond(&streamer, &cond_neg, t) {
-                        Ok(v) => Ok::<Vec<f32>, kokorin_pipeline::PipelineError>(v),
-                        Err(e) => {
-                            hooks.emit(JobEvent::Log(format!(
-                                "[Denoise] Warning: GPU uncond forward failed at step {}/{}: {e:?}; \
-                                 falling back to CPU streaming (slower)",
-                                step_idx + 1,
-                                params.steps
-                            )));
-                            dit_model
-                                .forward_streaming(&streamer, &cond_neg, t)
-                                .map_err(kokorin_pipeline::PipelineError::DitError)
-                        }
-                    }?
-                } else {
-                    dit_model.forward_streaming(&streamer, &cond_neg, t)?
-                };
-                crate::edit::guided_velocity(&v_pos, &v_neg, true_cfg_scale)
-            } else {
-                v_pos
-            };
-            hooks.emit(JobEvent::Log(format!(
-                "[Denoise] Step {}/{} completed in {:.2}s",
-                step_idx + 1,
-                params.steps,
-                t_step.elapsed().as_secs_f32()
-            )));
-            if stage_timing {
-                let now = dit_model.stage_timing_report().unwrap_or_default();
-                let d = now.since(&timing_prev);
-                timing_prev = now;
-                hooks.emit(JobEvent::Log(format!(
-                    "[Timing] step {}: transfers {:.0} ms | norms {:.0} ms | qkv {:.0} ms | \
-                     qk+rope {:.0} ms | attn {:.0} ms | mlp {:.0} ms | final {:.0} ms | \
-                     measured {:.0} ms | blocks {} | launches {}",
-                    step_idx + 1,
-                    d.transfers_ms,
-                    d.norms_ms,
-                    d.qkv_ms,
-                    d.qk_rope_ms,
-                    d.attention_ms,
-                    d.mlp_ms,
-                    d.final_ms,
-                    d.total_ms(),
-                    d.blocks,
-                    d.launches
-                )));
-            }
-            if step_idx == 0 {
-                emit_vram_watermark(hooks, "after step 1 (per-step scratch resident)");
-            }
-            // Sync-free per-step breakdown (shared helper, same line the edit
-            // route prints): the t2i route used to stay silent here.
-            if let Some(p) = gpu_perf.as_ref() {
-                crate::perf::emit_step_perf(
-                    hooks,
-                    p,
-                    crate::perf::StepPerfCtx {
-                        step_idx,
-                        total_steps: params.steps as usize,
+                    timing: StepTiming {
                         t_step,
                         t_entry,
                         concat_ms: 0.0,
                     },
-                );
-            }
-            // GPU gap tracking: close the step window with the internal-phase
-            // marks reconstructed from `StepPerf`, then report where the GPU
-            // idled inside this step.
-            if gap.enabled() {
-                let t_end = std::time::Instant::now();
-                if let Some(prev_end) = gap_prev_end.take() {
-                    gap_windows.push((prev_end, t_step));
-                }
-                gap.mark_at(t_step, &format!("s{}", step_idx + 1));
-                if let Some(p) = gpu_perf.as_ref() {
-                    gap.mark_step_phases(p);
-                }
-                gap.mark_at(t_end, "end");
-                gap_windows.push((t_step, t_end));
-                hooks.emit(JobEvent::Log(crate::gap::format_step_report(
-                    step_idx + 1,
-                    params.steps as usize,
-                    &gap.report_range(t_step, t_end),
-                )));
-                gap_prev_end = Some(t_end);
-            }
-            Ok(v)
+                },
+            )
         },
-        |step_idx, cur_latents| {
-            if preview_every > 0 && should_preview(step_idx, params.steps as usize, preview_every) {
-                // A failed preview must not fail the job (the final output is
-                // unaffected), but it is never silent: the warning surfaces in
-                // the CLI stdout and the server log alike.
-                let stored = fast_preview_png(cur_latents, params.height, params.width)
-                    .and_then(|png| params.store.put_file(&png, "png").map_err(JobError::from));
-                match stored {
-                    Ok(sha) => {
-                        hooks.emit(JobEvent::Preview {
-                            step: step_idx,
-                            sha: sha.clone(),
-                        });
-                        hooks.emit(JobEvent::Log(format!(
-                            "[Preview] Saved fast preview (<2ms): store entry {sha}"
-                        )));
-                    }
-                    Err(e) => hooks.emit(JobEvent::Log(format!(
-                        "[Preview] Warning: fast preview failed at step {}/{} (non-fatal): {e}",
-                        step_idx + 1,
-                        params.steps
-                    ))),
-                }
-            }
-            Ok(())
-        },
+        // Inline preview saving (non-fatal): the frame arrives with the
+        // pipeline's fast-projection cadence applied, and storing it never
+        // fails the job.
+        |frame| store_preview_frame(&frame, store, hooks, params.steps as usize),
     )?;
 
     // GPU gap tracking: loop-wide summary — which phase leaves the GPU idle.
-    if gap.enabled() {
-        hooks.emit(JobEvent::Log(crate::gap::format_gap_summary(
-            &gap.aggregate(&gap_windows),
-        )));
-        gap.stop();
-    }
+    runner.finish_gap();
 
     // Denoise→decode boundary: sync FIRST, release the DiT (drop_device),
     // verify_release, advance, then obtain the prefetched/resident decoder.
@@ -714,44 +595,14 @@ pub(crate) fn run_denoise_job_with(
         }
     }
 
-    // Final decode: the RESIDENT GpuVaeDecoder (gpu-banded) or the CPU
-    // decoder (`runtime.decode = cpu-fp32` / non-HIP).
+    // Final decode: the pipeline's `decode_target` — the resident
+    // `GpuVaeDecoder` on the gpu-banded path, the CPU decoder (loaded at the
+    // job start, symmetric with the edit route) otherwise.
     emit_vram_watermark(hooks, "before VAE decode");
-    let t_vae = std::time::Instant::now();
-    let band_rows = config.runtime.band_rows as usize;
-    let decoded = match resident_decoder.as_ref() {
-        Some(gpu) => {
-            hooks.emit(JobEvent::Log(
-                "[Stage 2] Running GPU-accelerated banded VAE decode (resident decoder)..."
-                    .to_string(),
-            ));
-            gpu.decode_gpu(&latents, params.height, params.width, band_rows)?
-        }
-        None => {
-            hooks.emit(JobEvent::Log(
-                "[Stage 2] Running CPU banded fp32 VAE decode...".to_string(),
-            ));
-            let vae_weights = VaeWeights::from_file(vae_path)?;
-            let vae_decoder = AutoencoderKLQwenImage21Decoder::from_weights(&vae_weights)?;
-            drop(vae_weights);
-            vae_decoder.decode(&latents, params.height, params.width, band_rows)?
-        }
+    let (out_w, out_h, rgb) = match resident_decoder.as_ref() {
+        Some(gpu) => pipeline.decode_target(&latents, Some(gpu))?,
+        None => pipeline.decode_target(&latents, None)?,
     };
-    hooks.emit(JobEvent::Log(format!(
-        "[Stage 2] VAE decode completed in {:.2}s",
-        t_vae.elapsed().as_secs_f32()
-    )));
-    let channels = if decoded.len() >= 4 * (params.height as usize * params.width as usize) {
-        4
-    } else {
-        3
-    };
-    let rgb = AutoencoderKLQwenImage21Decoder::to_interleaved(
-        &decoded,
-        channels,
-        params.height as usize,
-        params.width as usize,
-    )?;
 
     // Final teardown: release the resident decoder, sync, release guard.
     if let Some(r) = rig.as_mut() {
@@ -767,7 +618,7 @@ pub(crate) fn run_denoise_job_with(
     }
 
     hooks.emit(JobEvent::Phase(JobPhase::Save));
-    let png = encode_rgb_png(&rgb, params.width, params.height)?;
+    let png = encode_rgb_png(&rgb, out_w, out_h)?;
     let sha = params.store.put_file(&png, "png")?;
     match params.output.as_ref() {
         Some(path) => {
