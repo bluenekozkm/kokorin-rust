@@ -12,6 +12,8 @@
 //! - Reference latents concatenation `[ref_1, ref_2, ...] -> all_ref_latents`.
 //! - Deterministic target noise latent initialization from seed.
 //! - Iterative flow-matching denoise loop with DiT prefix-KV sequence conditioning.
+//! - Step-cadence bounded previews (center crop + border trim — the same
+//!   mechanism as the t2i route, so previews never stall the denoise loop).
 //! - Target latent slicing (condition ref latents discarded).
 //! - Banded CPU fp32 VAE decoding to clamped `[-1.0, 1.0]` pixels and RGB u8.
 
@@ -28,7 +30,7 @@ use crate::cancel::CancelToken;
 use crate::denoise::{DenoiseConfig, DenoiseLoop};
 use crate::error::PipelineError;
 use crate::scheduler::FlowMatchEulerDiscreteScheduler;
-use crate::t2i::{generate_normal_latents, T2IPreview};
+use crate::t2i::{decode_preview_latents, generate_normal_latents, T2IPreview};
 
 /// Maximum allowed reference images per request.
 pub const MAX_REFS: usize = 10;
@@ -298,8 +300,10 @@ pub struct EditOutput {
 /// `None` as the frame, and once more with the decoded preview frame whenever
 /// the preview cadence produced one for that step. `step_index` is 0-based,
 /// `total_steps` is the configured step count, and the frame is interleaved
-/// RGB u8 at the configured output resolution. Designed so a server can
-/// stream live progress (and occasional previews) while a job runs.
+/// RGB u8 at the bounded preview resolution (center crop + border trim — the
+/// t2i route's mechanism, so previews stay fast regardless of the output
+/// resolution). Designed so a server can stream live progress (and occasional
+/// previews) while a job runs.
 pub type EditProgressCallback = dyn Fn(usize, usize, Option<&[u8]>) + Send + Sync;
 
 /// Multi-Ref (1..10) Image Editing pipeline runtime.
@@ -311,7 +315,7 @@ pub struct EditPipeline {
     /// CPU-only `generate_edit` composition). The GPU ref-encode runs on the
     /// phase's resident `GpuVaeEncoder` instead.
     vae_encoder: AutoencoderKLQwenImage21Encoder,
-    /// CPU VAE decoder: preview decode during denoise stays CPU, and
+    /// CPU VAE decoder: bounded-crop previews during denoise stay CPU, and
     /// `runtime.decode = cpu-fp32` decodes the target on CPU. The
     /// gpu-banded final decode runs on the phase's resident `GpuVaeDecoder`.
     vae_decoder: AutoencoderKLQwenImage21Decoder,
@@ -500,7 +504,8 @@ impl EditPipeline {
     }
 
     /// Runs the denoise loop over `target_latents` (mutated in place) with
-    /// the pipeline's scheduler, preview cadence (banded CPU decode) and the
+    /// the pipeline's scheduler, preview cadence (bounded crop decode — the
+    /// t2i route's mechanism, so previews never stall the loop) and the
     /// registered progress callback. `inputs` carries the conditioning the
     /// step closure receives; `step_fn` evaluates one velocity prediction.
     /// Split out of `generate_edit` so a phase orchestrator can drive the
@@ -538,36 +543,32 @@ impl EditPipeline {
                 step_fn(step_idx, cur_target_latents)
             },
             |step_idx, cur_target_latents| {
-                // Each preview is a full banded CPU VAE decode — anything but
-                // free, so its cost is visible in the log instead of hiding
+                // Bounded preview (the t2i mechanism): center crop + border
+                // trim caps each decode at a small fixed crop, so a preview
+                // never stalls the denoise loop the way a full-resolution CPU
+                // VAE decode would. Preview quality is secondary to speed,
+                // and the cost stays visible in the log instead of hiding
                 // inside the step time.
                 let t_preview = std::time::Instant::now();
-                let decoded = decoder.decode(cur_target_latents, height, width, band_rows)?;
-                let channels = if decoded.len() >= 4 * (height as usize * width as usize) {
-                    4
-                } else {
-                    3
-                };
-                let rgb = AutoencoderKLQwenImage21Decoder::to_interleaved(
-                    &decoded,
-                    channels,
-                    height as usize,
-                    width as usize,
+                let preview = decode_preview_latents(
+                    decoder,
+                    cur_target_latents,
+                    height,
+                    width,
+                    step_idx,
+                    band_rows,
                 )?;
                 tracing::debug!(
                     step = step_idx,
+                    preview_w = preview.width,
+                    preview_h = preview.height,
                     elapsed_s = t_preview.elapsed().as_secs_f32(),
-                    "preview VAE decode finished"
+                    "bounded preview decode finished"
                 );
                 if let Some(cb) = progress.as_ref() {
-                    cb(step_idx, total_steps, Some(&rgb));
+                    cb(step_idx, total_steps, Some(&preview.rgb));
                 }
-                previews.push(T2IPreview {
-                    step: step_idx,
-                    width,
-                    height,
-                    rgb,
-                });
+                previews.push(preview);
                 Ok(())
             },
         );

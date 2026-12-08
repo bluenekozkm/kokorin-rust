@@ -489,7 +489,13 @@ impl TextToImagePipeline {
 }
 
 /// Decodes a bounded preview frame using center-crop and border trim.
-fn decode_preview_latents(
+///
+/// The preview is a center crop of the latent grid (capped at 32x32 latent px
+/// after the 2-latent-px border trim), so a preview decode stays small and
+/// fast regardless of the output resolution — the mechanism the edit route's
+/// previews reuse so they never stall the denoise loop like a full-resolution
+/// decode would.
+pub fn decode_preview_latents(
     decoder: &AutoencoderKLQwenImage21Decoder,
     cur_latents: &[f32],
     height: u32,

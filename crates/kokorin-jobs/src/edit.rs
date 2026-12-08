@@ -977,7 +977,7 @@ pub fn run_edit_job(
     }
     if !previews.is_empty() {
         hooks.emit(JobEvent::Log(format!(
-            "[Preview] Stored {} full decode preview(s) in {}",
+            "[Preview] Stored {} bounded-crop preview(s) in {}",
             previews.len(),
             params.store.files_dir().display()
         )));

@@ -702,8 +702,10 @@ fn test_edit_pipeline_progress_callback_events() {
         .unwrap();
 
     // One (step, total, None) call per step at velocity-evaluation start, plus
-    // one (step, total, Some(len)) call per decoded preview frame.
-    let expected_rgb_len = 3 * 256 * 256;
+    // one (step, total, Some(len)) call per decoded preview frame. Preview
+    // frames are bounded crops (the t2i mechanism): at 256x256 output each
+    // preview is a 12x12-latent (192x192 px) center crop, not full-res.
+    let expected_rgb_len = 3 * 192 * 192;
     let got = events.lock().expect("progress sink").clone();
     assert_eq!(
         got,
