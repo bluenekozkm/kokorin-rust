@@ -140,12 +140,7 @@ impl GpuGapTracker {
         let period = Duration::from_millis(cfg.sample_ms.max(1));
         let state = Arc::new(Mutex::new(State::empty()));
         let stop = Arc::new(AtomicBool::new(false));
-        let sampler = spawn_sampler(
-            Arc::clone(&state),
-            Arc::clone(&stop),
-            sysfs,
-            period,
-        );
+        let sampler = spawn_sampler(Arc::clone(&state), Arc::clone(&stop), sysfs, period);
         Self {
             cfg: Some(cfg),
             state,
@@ -172,7 +167,9 @@ impl GpuGapTracker {
     /// Marks keep being recorded even after the sample cap is hit — the
     /// timeline stays intact even when duty sampling stopped.
     pub fn mark_at(&self, at: Instant, name: &str) {
-        let Some(arc) = self.locked_state() else { return };
+        let Some(arc) = self.locked_state() else {
+            return;
+        };
         let mut st = arc.lock().expect("gpu gap state");
         let us = at.saturating_duration_since(st.base).as_micros() as u64;
         st.marks.push((us, name.to_string()));
@@ -185,7 +182,9 @@ impl GpuGapTracker {
     /// Zero-length phases (e.g. the txt chain on KV-cache decode steps) are
     /// skipped so the marks stay clean.
     pub fn mark_step_phases(&self, perf: &StepPerf) {
-        let Some(entry_from) = perf.entry_from else { return };
+        let Some(entry_from) = perf.entry_from else {
+            return;
+        };
         let mut t = entry_from;
         let push = |name: &str, ms: f64, t: &mut Instant| {
             if ms > 0.05 {

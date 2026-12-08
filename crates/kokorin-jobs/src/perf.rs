@@ -51,12 +51,8 @@ pub fn emit_step_perf(hooks: &JobHooks, p: &StepPerf, ctx: StepPerfCtx) {
         .done_at
         .map(|t| t_line.saturating_duration_since(t).as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
-    let pre_ms = p.head_ms
-        + p.prelude_upload_ms
-        + p.img_in_ms
-        + p.assemble_ms
-        + p.rope_ms
-        + p.scratch_ms;
+    let pre_ms =
+        p.head_ms + p.prelude_upload_ms + p.img_in_ms + p.assemble_ms + p.rope_ms + p.scratch_ms;
     let txt_step1 = if step_idx == 0 { p.txt_ms } else { 0.0 };
     let sum_ms =
         concat_ms + entry_ms + pre_ms + txt_step1 + p.blocks_ms + p.final_stage_ms + tail_ms;
@@ -119,7 +115,11 @@ pub fn emit_step_perf(hooks: &JobHooks, p: &StepPerf, ctx: StepPerfCtx) {
     if p.kv_copies > 0 {
         line.push_str(&format!(
             " kv={}copies{}={:.1}ms",
-            if p.kv_decode_step { "decode " } else { "capture " },
+            if p.kv_decode_step {
+                "decode "
+            } else {
+                "capture "
+            },
             p.kv_copies,
             p.kv_ms
         ));
