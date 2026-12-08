@@ -949,11 +949,8 @@ impl DitModel {
     /// `t = 0` row comes from the model-level head-consts cache (job-
     /// invariant — see [`DitModel::head_consts`]).
     fn modulation_params(&self, temb_t: &[f32]) -> crate::modulation::ModulationParams {
-        self.head_consts.modulation_params(
-            temb_t,
-            &self.weights.modulation,
-            self.config.hidden_dim,
-        )
+        self.head_consts
+            .modulation_params(temb_t, &self.weights.modulation, self.config.hidden_dim)
     }
 }
 

@@ -48,11 +48,7 @@ pub fn shared_prefix_rows(cond: &DitConditioning<'_>) -> Option<usize> {
     let block_lengths: Vec<usize> = cond
         .img_shapes
         .iter()
-        .map(|&(frame, height, width)| {
-            frame
-                .saturating_mul(height)
-                .saturating_mul(width)
-        })
+        .map(|&(frame, height, width)| frame.saturating_mul(height).saturating_mul(width))
         .collect();
     // The target image is the LAST block; its slots are appended after the
     // VLM sequence, so the VLM part is the mask minus the target slots.

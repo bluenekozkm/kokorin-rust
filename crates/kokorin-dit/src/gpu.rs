@@ -1149,11 +1149,17 @@ fn refill_staging_from_kv_layer(
 ) -> Result<(), DitError> {
     let t_kv = Instant::now();
     match layer {
-        KvLayerPair::Device { k: k_cache, v: v_cache } => {
+        KvLayerPair::Device {
+            k: k_cache,
+            v: v_cache,
+        } => {
             d_kn.copy_range_from_device_async(k_cache, 0, dst_offset, count, stream)?;
             d_v.copy_range_from_device_async(v_cache, 0, dst_offset, count, stream)?;
         }
-        KvLayerPair::Host { k: k_host, v: v_host } => {
+        KvLayerPair::Host {
+            k: k_host,
+            v: v_host,
+        } => {
             let k_slice = &k_host[..count];
             let v_slice = &v_host[..count];
             d_kn.copy_range_from_host_async(k_slice, dst_offset, count, stream)?;
@@ -3047,10 +3053,14 @@ impl GpuDiTRunner {
                     k: k_host,
                     v: v_host,
                 } => {
-                    let k =
-                        scratch.d_kn.copy_range_to_host(src_offset, count, k_host, None);
-                    let v =
-                        k.and_then(|()| scratch.d_v.copy_range_to_host(src_offset, count, v_host, None));
+                    let k = scratch
+                        .d_kn
+                        .copy_range_to_host(src_offset, count, k_host, None);
+                    let v = k.and_then(|()| {
+                        scratch
+                            .d_v
+                            .copy_range_to_host(src_offset, count, v_host, None)
+                    });
                     v.map(|()| 2u64)
                 }
             }
@@ -3679,7 +3689,8 @@ impl GpuDiTRunner {
         }
         if !matches!(attention_path(), AttentionPath::Materialized) {
             return Err(DitError::InvalidShape(
-                "the shared-prefix partial prefill requires KOKORIN_ATTN=mat (or unset)".to_string(),
+                "the shared-prefix partial prefill requires KOKORIN_ATTN=mat (or unset)"
+                    .to_string(),
             ));
         }
 
@@ -3803,14 +3814,7 @@ impl GpuDiTRunner {
         )?;
         self.step_perf.materialize_ms += t_mat.elapsed().as_secs_f64() * 1000.0;
         let t_gemm = Instant::now();
-        self.dispatch_banded_gemm(
-            &scratch.d_mod_in,
-            w_v,
-            &mut cache.d_v_compact,
-            m,
-            n,
-            k,
-        )?;
+        self.dispatch_banded_gemm(&scratch.d_mod_in, w_v, &mut cache.d_v_compact, m, n, k)?;
         self.step_perf.gemm_ms += t_gemm.elapsed().as_secs_f64() * 1000.0;
         self.mark(DiTStage::Qkv)?;
 

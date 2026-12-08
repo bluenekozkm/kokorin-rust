@@ -586,14 +586,20 @@ fn test_gpu_cfg_uncond_runner_captures_independently() {
             .and_then(|s| s.kv_cache.as_deref())
             .expect("uncond cache");
         assert_eq!(neg_cache.row_offset, 5, "step {step}: neg cache offset");
-        assert_eq!(neg_cache.prefix_len, 1, "step {step}: neg cache holds unique rows only");
+        assert_eq!(
+            neg_cache.prefix_len, 1,
+            "step {step}: neg cache holds unique rows only"
+        );
         let pos_cache = runner
             .scratch
             .as_ref()
             .and_then(|s| s.kv_cache.as_deref())
             .expect("cond cache");
         assert_eq!(pos_cache.row_offset, 0, "step {step}: pos cache offset");
-        assert_eq!(pos_cache.prefix_len, 7, "step {step}: pos cache holds the whole prefix");
+        assert_eq!(
+            pos_cache.prefix_len, 7,
+            "step {step}: pos cache holds the whole prefix"
+        );
 
         // Euler-ish update over the TARGET latents only, as in `run_steps`.
         let split_at = cur_latents.len() - target_elems;
@@ -625,7 +631,18 @@ fn test_gpu_shared_prefix_partial_prefill_bitexact() {
     // A: uncached — every step runs the full sequence on both runners.
     let mut latents_a = latents.clone();
     let mut model_a = DitModel::from_streamer(&streamer, mat_config()).expect("model a");
-    let out_a = run_cfg_steps(&mut model_a, &streamer, &pos_txt, &neg_txt, &pos_mask, &neg_mask, &shapes, &mut latents_a, 3, false);
+    let out_a = run_cfg_steps(
+        &mut model_a,
+        &streamer,
+        &pos_txt,
+        &neg_txt,
+        &pos_mask,
+        &neg_mask,
+        &shapes,
+        &mut latents_a,
+        3,
+        false,
+    );
     drop(model_a);
 
     // B: KV cache on — the uncond step 1 runs the shared-prefix partial
@@ -633,7 +650,18 @@ fn test_gpu_shared_prefix_partial_prefill_bitexact() {
     let mut latents_b = latents.clone();
     let mut model_b = DitModel::from_streamer(&streamer, mat_config()).expect("model b");
     model_b.set_use_kv_cache(true);
-    let out_b = run_cfg_steps(&mut model_b, &streamer, &pos_txt, &neg_txt, &pos_mask, &neg_mask, &shapes, &mut latents_b, 3, true);
+    let out_b = run_cfg_steps(
+        &mut model_b,
+        &streamer,
+        &pos_txt,
+        &neg_txt,
+        &pos_mask,
+        &neg_mask,
+        &shapes,
+        &mut latents_b,
+        3,
+        true,
+    );
 
     assert_bitexact_cfg(&out_a, &out_b, "shared-prefix partial prefill");
 }
@@ -653,14 +681,36 @@ fn test_gpu_shared_prefix_host_storage_bitexact() {
 
     let mut latents_a = latents.clone();
     let mut model_a = DitModel::from_streamer(&streamer, mat_config()).expect("model a");
-    let out_a = run_cfg_steps(&mut model_a, &streamer, &pos_txt, &neg_txt, &pos_mask, &neg_mask, &shapes, &mut latents_a, 3, false);
+    let out_a = run_cfg_steps(
+        &mut model_a,
+        &streamer,
+        &pos_txt,
+        &neg_txt,
+        &pos_mask,
+        &neg_mask,
+        &shapes,
+        &mut latents_a,
+        3,
+        false,
+    );
     drop(model_a);
 
     let mut latents_b = latents.clone();
     let mut model_b = DitModel::from_streamer(&streamer, mat_config()).expect("model b");
     model_b.set_use_kv_cache(true);
     model_b.set_kv_cache_storage(KvCacheStorage::HostPinned);
-    let out_b = run_cfg_steps(&mut model_b, &streamer, &pos_txt, &neg_txt, &pos_mask, &neg_mask, &shapes, &mut latents_b, 3, true);
+    let out_b = run_cfg_steps(
+        &mut model_b,
+        &streamer,
+        &pos_txt,
+        &neg_txt,
+        &pos_mask,
+        &neg_mask,
+        &shapes,
+        &mut latents_b,
+        3,
+        true,
+    );
 
     assert_bitexact_cfg(&out_a, &out_b, "shared-prefix host-pinned storage");
 }

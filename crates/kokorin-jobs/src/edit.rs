@@ -388,11 +388,10 @@ pub fn run_edit_job(
             // the last reference image) live in the pos cache — the neg cache
             // declares only the unique trailing text. No reference image (or
             // a degenerate mask) keeps the independent whole-prefix capture.
-            let neg_unique_rows =
-                match crate::phase::shared_prefix_slot_rows(&neg.image_pad_mask) {
-                    Some(shared) if shared < neg_prefix_rows => neg_prefix_rows - shared,
-                    _ => neg_prefix_rows,
-                };
+            let neg_unique_rows = match crate::phase::shared_prefix_slot_rows(&neg.image_pad_mask) {
+                Some(shared) if shared < neg_prefix_rows => neg_prefix_rows - shared,
+                _ => neg_prefix_rows,
+            };
             let neg_cache_gib = crate::phase::kv_cache_gib(config, neg_unique_rows)?;
             total_cache_gib += neg_cache_gib;
             neg_prefix_info = format!(" + neg {neg_unique_rows} unique");

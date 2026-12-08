@@ -32,8 +32,7 @@ pub use block::{
     swiglu_mlp, DitBlock,
 };
 pub use conditioning::{
-    DitConditioning, JointLayout, shared_prefix_rows, shared_prefix_slot_rows,
-    IMG_TOKENS_PER_SLOT,
+    shared_prefix_rows, shared_prefix_slot_rows, DitConditioning, JointLayout, IMG_TOKENS_PER_SLOT,
 };
 pub use error::DitError;
 pub use gpu::{

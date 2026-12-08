@@ -73,8 +73,7 @@ fn dot(x: &[f32], w: &[f32]) -> f32 {
         acc[6] += x[b + 6] * w[b + 6];
         acc[7] += x[b + 7] * w[b + 7];
     }
-    let mut total =
-        acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+    let mut total = acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
     let tail = n8 * 8;
     for j in tail..x.len() {
         total += x[j] * w[j];

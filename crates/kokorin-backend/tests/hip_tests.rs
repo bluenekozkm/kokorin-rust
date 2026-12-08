@@ -511,11 +511,7 @@ fn test_hip_dequant_q8_0_transpose_fused_parity() {
     // Tile-boundary coverage: out_features is not a multiple of the 128-row
     // tile, in_features is a multiple of 32 (Q8 superblocks) but not of the
     // other tile edges; the third case is a clean multiple of both.
-    for &(in_features, out_features) in &[
-        (96usize, 300usize),
-        (256, 350),
-        (1024, 512),
-    ] {
+    for &(in_features, out_features) in &[(96usize, 300usize), (256, 350), (1024, 512)] {
         let elements = in_features * out_features;
         let blocks = elements / 32;
 

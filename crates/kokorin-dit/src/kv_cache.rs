@@ -316,7 +316,10 @@ mod tests {
         assert_eq!(img_tile.mode, ATTN_MODE_IMAGE);
         assert_eq!(img_tile.q_start, 6);
         assert_eq!(img_tile.q_rows, 4);
-        assert_eq!(img_tile.u_hi, 10, "the image key bound is the global block end");
+        assert_eq!(
+            img_tile.u_hi, 10,
+            "the image key bound is the global block end"
+        );
         // Bands keep COMPACTED start rows (the QK/PV GEMMs index the
         // compacted Q/out rows with them); the width is the global key
         // bound the band's widest tile needs.
@@ -336,8 +339,8 @@ mod tests {
     #[test]
     fn partial_prefill_plan_rejects_a_full_band() {
         // shared_len >= seq_len leaves no band rows: reject loud.
-        let err = build_partial_prefill_plan(10, 10, &[-1i32; 10], 127)
-            .expect_err("empty band rejected");
+        let err =
+            build_partial_prefill_plan(10, 10, &[-1i32; 10], 127).expect_err("empty band rejected");
         assert!(err.to_string().contains("must be < seq_len"), "{err}");
     }
 
